@@ -8,7 +8,7 @@ assumptions turned out to be wrong and are listed under "Gaps".
 A milestone is done only when its acceptance checks pass **against real Postgres and RabbitMQ**
 (Docker isn't available on the current dev machine, so that's still outstanding for M1).
 
-## Status (2026-11-28, 12:25 IST)
+## Status (2026-11-28, 12:15 IST)
 
 Done and tested on real PostgreSQL: M2 (workflow core), M3 (certificates, PDF+QR, cancel,
 correction), M4 (verification, partner bulk, rate limits, signed webhooks, rebuild), M5
