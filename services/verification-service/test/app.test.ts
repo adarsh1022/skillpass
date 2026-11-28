@@ -35,10 +35,15 @@ describe(SERVICE_NAME, () => {
   });
 
   it('readiness reports exactly the dependencies this service owns', async () => {
-    const res = await request(createApp({ logger, readinessChecks: checks({ rabbitmq: down }) })).get('/health/ready');
-    expect(res.status).toBe(503);
-    expect(Object.keys(res.body.checks).sort()).toEqual([...expectedDeps].sort());
-    expect(res.body.checks.rabbitmq.status).toBe('down');
+    // Changed in M4 (assignment T3/M6): a broker outage must NOT stop verification answering,
+    // so RabbitMQ only degrades readiness. Postgres (the read model) is the critical dependency.
+    const brokerDown = await request(createApp({ logger, readinessChecks: checks({ rabbitmq: down }) })).get('/health/ready');
+    expect(brokerDown.status).toBe(200);
+    expect(brokerDown.body.status).toBe('degraded');
+    expect(Object.keys(brokerDown.body.checks).sort()).toEqual([...expectedDeps].sort());
+    expect(brokerDown.body.checks.rabbitmq.status).toBe('down');
+    const dbDown = await request(createApp({ logger, readinessChecks: checks({ postgres: down }) })).get('/health/ready');
+    expect(dbDown.status).toBe(503);
   });
 
   it('.env.example satisfies the config schema', () => {

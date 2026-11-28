@@ -1,6 +1,9 @@
-import { queuesOwnedBy } from '@skillpass/contracts';
+import { QUEUES, queuesOwnedBy, type CertificateSnapshotV1 } from '@skillpass/contracts';
 import {
   AmqpClient,
+  PermanentEventError,
+  idempotentHandler,
+  startConsumer,
   assertConsumerQueue,
   closeHttpServer,
   createLogger,
@@ -13,6 +16,8 @@ import { Redis } from 'ioredis';
 import { SERVICE_NAME, createApp } from './app';
 import { envSchema } from './config';
 import { createPrismaClient } from './db';
+import { projectCertificate } from './verification/projection';
+import { RedisRateLimiter } from './verification/rate-limit';
 
 function main(): void {
   const config = loadConfig(envSchema);
@@ -40,16 +45,33 @@ function main(): void {
     logger,
     connectionName: SERVICE_NAME,
     onConnected: async (channel) => {
-      // The projection consumer (service-kit startConsumer + idempotentHandler) attaches here with
-      // its business logic in M4. Attaching it earlier would ack real events without projecting them.
       for (const q of ownedQueues) await assertConsumerQueue(channel, q);
+      // Projection consumer: version-guarded upserts make duplicates and reordering harmless.
+      await startConsumer({
+        channel,
+        queue: QUEUES.verificationProjection,
+        logger,
+        handler: idempotentHandler({
+          db: prisma,
+          consumer: QUEUES.verificationProjection.name,
+          handle: async (event, tx, ctx) => {
+            const payload = event.payload as { certificate?: CertificateSnapshotV1 };
+            if (!payload.certificate) throw new PermanentEventError(`unexpected event ${event.eventType}`);
+            const changed = await projectCertificate(tx, event, payload.certificate);
+            ctx.logger.info({ certificateNumber: payload.certificate.certificateNumber, version: payload.certificate.version, changed }, 'certificate projected');
+          },
+        }),
+      });
     },
   });
   amqp.start();
 
+  const limiter = new RedisRateLimiter(redis, () => undefined);
+
   const app = createApp({
     logger,
     trustProxy: config.TRUST_PROXY,
+    api: { db: prisma, jwtSecret: config.JWT_SECRET, limiter, publicRateLimitPerMinute: config.PUBLIC_RATE_LIMIT_PER_MINUTE },
     readinessChecks: {
       postgres: () => prisma.$queryRaw`SELECT 1`,
       rabbitmq: async () => {
