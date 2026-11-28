@@ -5,3 +5,5 @@
 **/coverage
 .git
 apps/web/dist
+.data
+docs/*.pdf

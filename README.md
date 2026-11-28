@@ -87,8 +87,9 @@ replay but costs more to operate. For replay we keep our own event log instead (
 
 Tests run against **real PostgreSQL 16** through `embedded-postgres` (npm). It starts the official
 binaries and applies every migration, so the constraints, triggers, row locks and `SKIP LOCKED`
-queries are tested for real, without Docker. RabbitMQ has no such option. Broker-facing code is
-unit-tested with a fake channel, and the broker integration suite is written but **not yet run**.
+queries are tested for real, without Docker. Broker-facing code is unit-tested with a fake channel,
+**and** the broker integration suite and the full journey were run against the Docker Compose
+stack (real Postgres, RabbitMQ and Redis). See [Test results](#test-results).
 
 | Requirement | Status | Proven by |
 |---|---|---|
@@ -97,7 +98,7 @@ unit-tested with a fake channel, and the broker integration suite is written but
 | M3 concurrent approvals advance once | Done | `workflow.db.test.ts` (3 officers at once) |
 | M4 75 candidates, flaky WhatsApp/SMS → exactly one message each | Done | `notification.db.test.ts` (providers' own records) |
 | M5 worker crash mid-batch → no gaps, no duplicates | Done | `certificate.db.test.ts` (kill at #38, redeliver all 75) |
-| M6 approvals down → verification still correct | Done (component) | `verification.db.test.ts` runs with broker and Redis down; readiness stays 200 `degraded` |
+| M6 approvals down → verification still correct, nothing approved before the outage is lost | Done | `verification.db.test.ts` (broker and Redis down); on Docker: `workflow-service` stopped → verify still 200 VALID; RabbitMQ stopped during an approval → approval 200, certificates issued after the broker returned, no duplicates |
 | M7 cancel → employer sees invalid, partners notified even if offline | Done | `webhooks-rebuild.db.test.ts` (signature verified, tampering detected) |
 | M8 correction → new valid, old points to new | Done | `certificate.db.test.ts`, `verification.db.test.ts` |
 | M9 officer on leave → hand-over or escalation | Done | `delegation.db.test.ts` |
@@ -106,7 +107,7 @@ unit-tested with a fake channel, and the broker integration suite is written but
 | N1–N7 never-rules | Done (see tests named after them) | DB constraints and triggers are a second line under the service checks |
 | F3 quality team reviews large batches | Done | `quality.db.test.ts` |
 | F8 live updates | Partial: the console refreshes every 3 s (polling, not push) | — |
-| T7 one command | `docker compose up --build` written, **not run here (no Docker)** | — |
+| T7 one command | Done | `docker compose up --build -d`: all images built, 8 containers up, migrations and seed applied, every service `ready` |
 
 Results of the last full run: [Test results](#test-results).
 
@@ -127,6 +128,15 @@ docker compose stop rabbitmq                # broker down: approvals still succe
 docker compose start rabbitmq               # …and are published on reconnect
 ```
 RabbitMQ UI: http://localhost:15672 (skillpass / skillpass). Look at the `*.dlq` queues there.
+
+After RabbitMQ restarts, services reconnect with exponential backoff (capped at 30 s), so
+waiting events can take up to about 30 s to resume.
+
+**Troubleshooting.** If `rabbitmq` exits with `Error when reading /var/lib/rabbitmq/.erlang.cookie:
+eacces`, the `skillpass_rabbitmqdata` volume holds a root-owned cookie (seen once after an
+interrupted first start; a fresh volume doesn't do this). Repair it without losing data:
+`docker run --rm -v skillpass_rabbitmqdata:/v alpine chown 100:101 /v/.erlang.cookie`, then
+`docker compose up -d`.
 
 ### B. Without Docker (what was actually run on the dev machine)
 Requires Node ≥ 20.17. Real Postgres comes from npm. **RabbitMQ is still needed for anything
@@ -155,16 +165,17 @@ Demo users (password `SkillPass#dev1`, all `@skillpass.local`): `tc.pune`, `tc.n
 spreadsheets are in `demo/`.
 
 ### Test results
-Results of the last run, on Windows 11 with Node 20.17 and no Docker:
+Results of the last run, on Windows 11, Node 20.17, Docker 29.6.1 and Compose v5.1.4:
 
 | Suite | Result |
 |---|---|
 | `npm run build`, `npm run typecheck` | pass (all 7 workspaces) |
 | `npm test` (unit, no infrastructure) | **143 passed**: contracts 10, service-kit 95, workflow 27, certificate 3, verification 5, notification 3 |
 | `npm run test:db` (real PostgreSQL 16, embedded) | **45 passed**: workflow 21, certificate 8, verification 12, notification 4 |
-| `scripts/demo.mjs` against local services + real Postgres | every step through state approval passes; stops at issuance (needs RabbitMQ) |
-| `npm run test:integration` (RabbitMQ) | **not run**: no broker on the dev machine. It fails with "infrastructure unreachable" by design |
-| `docker compose up` | **not run**: no Docker on the dev machine |
+| `npm run test:integration` (Docker Postgres + RabbitMQ) | **5 passed**: outbox delivered once after the publisher returns, inbox dedup, invalid payload → DLQ, 3 failures then success via the retry queue, concurrent relays publish each row once |
+| `docker compose up --build -d` | 4 service images + web built; 8 containers running; 7 with healthchecks report healthy (web has none); migrations applied; seed ran; all 4 services `/health/ready` = 200 |
+| `node scripts/demo.mjs` against the Docker stack | all 20 steps pass end to end (upload → approvals → issuance → PDF/QR → verify → notify → partner bulk → cancel → verify says REVOKED → audit) in 2 of 3 runs. The first run hit a transient connection reset on a GET (it never reached the service); the script now retries GETs |
+| Failure drill on the Docker stack | RabbitMQ stopped: approval still 200, 0 certificates while down, 3/3 issued after restart, no duplicates. workflow-service stopped: verification 200 VALID, readiness `ready` |
 
 ## Key decisions
 
@@ -197,15 +208,18 @@ me directing scope, reviewing and deciding. How the output was checked:
   - pdfkit failing to load from CommonJS.
 - Library behaviour was checked in the installed source rather than assumed. For example,
   amqplib fails pending confirms on channel close; `embedded-postgres` and fontkit are ESM-only.
-- Nothing that wasn't executed is claimed as passing. The broker integration suite and
-  Docker Compose are explicitly marked unverified throughout.
+- Nothing that wasn't executed is claimed as passing. The broker suite and Docker Compose stayed
+  marked unverified until they were actually run on Docker. That run found one environment issue,
+  a root-owned RabbitMQ cookie in an old volume (see Troubleshooting).
 - Commits are per milestone, with what was tested stated in each message.
 
 ## Known bugs, limitations and next steps
 
-- **Not run end to end through RabbitMQ or Docker** (neither was available). Each service's
-  logic is proven on real Postgres, and the AMQP code with a fake channel. First thing to do
-  with Docker: `npm run test:integration` and `node scripts/demo.mjs`.
+- Moments M4 (75 candidates) and M5 (crash mid-batch) are proven per service on real Postgres.
+  On Docker only smaller batches (4–6 candidates) went through the broker. No 75-candidate load
+  run through RabbitMQ was done.
+- Services run `prisma migrate deploy` via `npx` at container start, which takes about 50 s
+  before HTTP is up. A separate migration job would make starts faster (ADR-013).
 - **No eligibility override.** N3 holds trivially (ineligible candidates are never certified),
   but the state office can't override with a reason yet.
 - **Live updates are polling** (3 s), not server push. Next: SSE fed by events via Redis pub/sub.

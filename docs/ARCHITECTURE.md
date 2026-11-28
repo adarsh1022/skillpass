@@ -74,19 +74,27 @@ Employer scans QR ────────────────────�
 
 ## 4. State machines
 
-**Batch** (workflow). Every transition is an `UPDATE … WHERE id = ? AND version = ?`. A losing
-racer gets `409`.
+**Batch** (workflow). Every transition runs in one transaction that first locks the batch row
+(`SELECT … FOR UPDATE`), so concurrent decisions on one batch serialise. A request that arrives
+after the stage has moved on gets `409`.
 
 ```
-DRAFT ──submit──▶ SUBMITTED ──k-th distinct district APPROVE──▶ DISTRICT_APPROVED ──state APPROVE──▶ STATE_APPROVED
-                     │  └─any district REJECT─▶ REJECTED              └──state REJECT──▶ REJECTED
+DRAFT ──submit──▶ SUBMITTED ──k-th distinct district APPROVE──▶ [QUALITY_REVIEW if large] ──▶ DISTRICT_APPROVED ──state APPROVE──▶ STATE_APPROVED
+  ▲                  │                                                │                          │
+  └── fix + resubmit ┴── RETURN (any stage, with reason) ─▶ RETURNED  └── REJECT (any stage) ─▶ REJECTED (final)
 ```
 
-- Candidates can be edited only in DRAFT. Rejection is terminal for a batch (resubmission means
-  a new batch). This keeps the approval history unambiguous.
-- `requiredDistrictApprovals` (default 2) is stored on the batch. `UNIQUE(batch, stage, officer)`
-  stops one officer from counting twice, even when two requests race.
-- Officers may act only on batches in their district (RBAC scope claim).
+- Candidates can be edited only in DRAFT or RETURNED. Each submission is a numbered round:
+  candidates, evaluations and approvals belong to a round, so a resubmission needs fresh
+  approvals and earlier rounds stay as history. REJECTED is final.
+- `requiredDistrictApprovals` (default 2) is stored on the batch. `UNIQUE(batch, round, stage,
+  officer)` and `UNIQUE(batch, round, stage, actedBy)` stop anyone counting twice, in person or
+  through a hand-over, even when requests race.
+- Officers act on batches in their district, or in a district they cover through a hand-over
+  that is in force at the moment of acting.
+- A batch whose candidate count reaches the course's `qualityReviewMinCandidates` goes to the
+  quality team after the district quorum. Every pending stage has a deadline, and overdue
+  batches are escalated.
 
 **Rule sets** (workflow): `DRAFT → ACTIVE → RETIRED`. Rules are frozen by a DB trigger once a
 set leaves DRAFT. A partial unique index allows one ACTIVE set per course. A batch pins the set

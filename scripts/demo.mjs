@@ -39,7 +39,20 @@ async function call(svc, path, { token, body, raw, contentType, method, apiKey }
     payload = JSON.stringify(body);
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(`${URLS[svc]}${path}`, { method: method ?? (payload ? 'POST' : 'GET'), headers, body: payload });
+  const verb = method ?? (payload ? 'POST' : 'GET');
+  let res;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      res = await fetch(`${URLS[svc]}${path}`, { method: verb, headers, body: payload });
+      break;
+    } catch (err) {
+      // Docker Desktop's port forwarding on Windows occasionally resets a pooled keep-alive
+      // connection before the request reaches the service. Retry only safe, read-only GETs;
+      // never repeat a state-changing request.
+      if (verb !== 'GET' || attempt >= 3) throw err;
+      await sleep(300);
+    }
+  }
   const type = res.headers.get('content-type') ?? '';
   const data = type.includes('json') ? await res.json() : Buffer.from(await res.arrayBuffer());
   return { status: res.status, data };

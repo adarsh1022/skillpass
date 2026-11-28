@@ -8,14 +8,16 @@ assumptions turned out to be wrong and are listed under "Gaps".
 A milestone is done only when its acceptance checks pass **against real Postgres and RabbitMQ**
 (Docker isn't available on the current dev machine, so that's still outstanding for M1).
 
-## Status (2026-11-28, 12:15 IST)
+## Status (2026-11-28, ~13:10 IST)
 
 Done and tested on real PostgreSQL: M2 (workflow core), M3 (certificates, PDF+QR, cancel,
 correction), M4 (verification, partner bulk, rate limits, signed webhooks, rebuild), M5
-(notifications), M6 (hand-overs, deadlines, escalation, stuck view). M7 is partial: polling
-console, compose written. M8 docs are written. F3 quality review is done too. **Not built:** eligibility override,
-SSE push, OpenAPI file. **Not run:** RabbitMQ integration suite, docker compose (no Docker on the
-dev machine). See README "What is built and how it is proven".
+(notifications), M6 (hand-overs, deadlines, escalation, stuck view). F3 quality review is done
+too. **On Docker:** compose builds and runs (8 containers), the M1 broker integration suite passes
+(5/5), the full demo journey passes through RabbitMQ, and the failure drill (broker down, approvals
+down) behaves as designed. M7 is partial: polling console instead of push. M8 docs are written.
+**Not built:** eligibility override, SSE push, OpenAPI file. **Not done by code:** public GitHub
+repo (D1) and video (D6). See README "Test results".
 
 ## Assignment requirements (IDs used below and in tests)
 

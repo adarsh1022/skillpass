@@ -54,7 +54,7 @@ never calls workflow-service.
 }
 ```
 
-**`workflow.batch.rejected`**: `{ batchId, batchCode, trainingCenterId, stage: DISTRICT|STATE, reason, rejectedByUserId, rejectedAt }`
+**`workflow.batch.rejected`**: `{ batchId, batchCode, trainingCenterId, stage: DISTRICT|QUALITY|STATE, reason, rejectedByUserId, rejectedAt }`
 
 **Certificate snapshot** (embedded in every `certificate.*` event as `certificate`):
 
