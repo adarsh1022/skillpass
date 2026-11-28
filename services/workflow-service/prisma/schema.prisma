@@ -25,6 +25,8 @@ enum Role {
   TRAINING_CENTER_ADMIN
   DISTRICT_OFFICER
   STATE_OFFICER
+  /// reviews large batches between the district and the state stage (F3)
+  QUALITY_OFFICER
 }
 
 enum RuleSetStatus {
@@ -37,6 +39,8 @@ enum BatchStatus {
   DRAFT
   SUBMITTED
   DISTRICT_APPROVED
+  /// large batch: quality team review after the district quorum (F3)
+  QUALITY_REVIEW
   STATE_APPROVED
   /// sent back to the centre with a reason; editable and resubmittable (new round)
   RETURNED
@@ -45,6 +49,7 @@ enum BatchStatus {
 
 enum ApprovalStage {
   DISTRICT
+  QUALITY
   STATE
 }
 

@@ -38,7 +38,7 @@ export function workflowRouter(deps: { db: Db; jwtSecret: string }): Router {
   const { db } = deps;
   const r = Router();
   const auth = requireAuth({ secret: deps.jwtSecret });
-  const staff = [auth, requireRole('SYSTEM_ADMIN', 'TRAINING_CENTER_ADMIN', 'DISTRICT_OFFICER', 'STATE_OFFICER')];
+  const staff = [auth, requireRole('SYSTEM_ADMIN', 'TRAINING_CENTER_ADMIN', 'DISTRICT_OFFICER', 'STATE_OFFICER', 'QUALITY_OFFICER')];
 
   // ---- courses & versioned rules (state office sets rules: F4)
   r.get('/api/v1/courses', ...staff, async (_req, res) => {
@@ -61,7 +61,7 @@ export function workflowRouter(deps: { db: Db; jwtSecret: string }): Router {
   });
   r.get('/api/v1/batches', ...staff, async (req, res) => {
     const status = typeof req.query.status === 'string' ? req.query.status.toUpperCase() : undefined;
-    if (status && !['DRAFT', 'SUBMITTED', 'DISTRICT_APPROVED', 'STATE_APPROVED', 'RETURNED', 'REJECTED'].includes(status)) {
+    if (status && !['DRAFT', 'SUBMITTED', 'QUALITY_REVIEW', 'DISTRICT_APPROVED', 'STATE_APPROVED', 'RETURNED', 'REJECTED'].includes(status)) {
       throw HttpError.badRequest('Unknown status filter');
     }
     res.json({ items: await svc.listBatches(db, req.auth!, status) });
@@ -107,7 +107,7 @@ export function workflowRouter(deps: { db: Db; jwtSecret: string }): Router {
   });
 
   // ---- officer decisions (F2, F4)
-  r.post('/api/v1/batches/:id/decisions', auth, requireRole('DISTRICT_OFFICER', 'STATE_OFFICER'), async (req, res) => {
+  r.post('/api/v1/batches/:id/decisions', auth, requireRole('DISTRICT_OFFICER', 'QUALITY_OFFICER', 'STATE_OFFICER'), async (req, res) => {
     const body = decisionBody.parse(req.body);
     res.json(await svc.decide(db, req.auth!, uuidParam(req.params.id), body.decision, body.reason, body.onBehalfOf));
   });

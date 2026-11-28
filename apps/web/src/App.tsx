@@ -228,7 +228,7 @@ function BatchDetail({ s, id }: { s: Session; id: string }) {
           <button onClick={() => void act(api(`/svc/workflow/api/v1/batches/${id}/submit`, { token: s.token, body: {} }))}>{batch.status === 'RETURNED' ? 'Resubmit' : 'Submit for approval'}</button>
         </p>
       )}
-      {['DISTRICT_OFFICER', 'STATE_OFFICER'].includes(role) && ['SUBMITTED', 'DISTRICT_APPROVED'].includes(String(batch.status)) && (
+      {['DISTRICT_OFFICER', 'QUALITY_OFFICER', 'STATE_OFFICER'].includes(role) && ['SUBMITTED', 'QUALITY_REVIEW', 'DISTRICT_APPROVED'].includes(String(batch.status)) && (
         <p>
           <input placeholder="Reason (required to send back / reject)" value={reason} onChange={(e) => setReason(e.target.value)} size={40} />{' '}
           <button onClick={() => void act(api(`/svc/workflow/api/v1/batches/${id}/decisions`, { token: s.token, body: { decision: 'APPROVE' } }))}>Approve</button>{' '}

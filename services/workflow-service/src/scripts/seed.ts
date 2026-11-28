@@ -20,7 +20,7 @@ const CENTERS = [
 type SeedUser = {
   email: string;
   fullName: string;
-  role: 'SYSTEM_ADMIN' | 'TRAINING_CENTER_ADMIN' | 'DISTRICT_OFFICER' | 'STATE_OFFICER';
+  role: 'SYSTEM_ADMIN' | 'TRAINING_CENTER_ADMIN' | 'DISTRICT_OFFICER' | 'STATE_OFFICER' | 'QUALITY_OFFICER';
   centerCode?: (typeof CENTERS)[number]['code'];
   districtCode?: string;
 };
@@ -33,6 +33,8 @@ const USERS: SeedUser[] = [
   { email: 'do2.pune@skillpass.local', fullName: 'Pune District Officer 2', role: 'DISTRICT_OFFICER', districtCode: 'MH-PUN' },
   { email: 'do.nagpur@skillpass.local', fullName: 'Nagpur District Officer', role: 'DISTRICT_OFFICER', districtCode: 'MH-NAG' },
   { email: 'state@skillpass.local', fullName: 'State Officer', role: 'STATE_OFFICER' },
+  { email: 'state2@skillpass.local', fullName: 'State Officer 2 (checker)', role: 'STATE_OFFICER' },
+  { email: 'quality@skillpass.local', fullName: 'Quality Team', role: 'QUALITY_OFFICER' },
 ];
 
 const DEMO_COURSES = [

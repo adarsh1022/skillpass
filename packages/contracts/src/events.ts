@@ -52,7 +52,7 @@ export const batchRejectedV1 = z
     batchId: uuid,
     batchCode: z.string().min(1),
     trainingCenterId: uuid,
-    stage: z.enum(['DISTRICT', 'STATE']),
+    stage: z.enum(['DISTRICT', 'QUALITY', 'STATE']),
     reason: z.string().min(1),
     rejectedByUserId: uuid,
     rejectedAt: isoDateTime,

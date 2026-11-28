@@ -10,6 +10,8 @@ export const ruleSetRulesSchema = z
     minAttendancePct: z.number().min(0).max(100),
     minAssessmentScore: z.number().min(0).max(100),
     requirePracticalPass: z.boolean(),
+    /** Batches with at least this many candidates get a quality-team review (F3). Absent = default. */
+    qualityReviewMinCandidates: z.number().int().min(1).max(100_000).optional(),
   })
   .strict();
 export type RuleSetRules = z.infer<typeof ruleSetRulesSchema>;

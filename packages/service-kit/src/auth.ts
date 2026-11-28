@@ -9,7 +9,7 @@ import { HttpError } from './errors';
  * library) and deliberately narrow: exactly one algorithm, fixed issuer and audience.
  */
 
-export const ROLES = ['SYSTEM_ADMIN', 'TRAINING_CENTER_ADMIN', 'DISTRICT_OFFICER', 'STATE_OFFICER'] as const;
+export const ROLES = ['SYSTEM_ADMIN', 'TRAINING_CENTER_ADMIN', 'DISTRICT_OFFICER', 'STATE_OFFICER', 'QUALITY_OFFICER'] as const;
 export type Role = (typeof ROLES)[number];
 
 export const TOKEN_ISSUER = 'skillpass.workflow-service';

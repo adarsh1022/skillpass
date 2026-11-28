@@ -33,7 +33,7 @@ follows:
 | Who cancels | Maker-checker: anyone on staff requests, and a **different** state officer approves (DB check constraint) | A single click shouldn't be able to destroy a valid certificate |
 | What partners see, and what they're told | Full record for a valid API key. Webhook to **every partner that checked** that certificate, with no personal data in the payload | F7, M7, N6 |
 | "Exactly one certificate on their phone" | One notification per certificate event. Provider idempotency key per notification and channel. Timeouts are treated as ambiguous and retried on the same channel before falling back to SMS | Moment M4 with providers that time out after delivering |
-| Quality-team review of large batches | **Not built** (see limitations) | Time. Depth beats breadth |
+| Which batches are "big" (quality team) | `qualityReviewMinCandidates` in the **versioned course rules** (default 50). After the district quorum a big batch goes to `QUALITY_REVIEW`; the quality team approves, sends back or rejects | Thresholds are policy, like pass marks, so they live in data (T5) |
 
 ## Architecture
 
@@ -104,7 +104,7 @@ unit-tested with a fake channel, and the broker integration suite is written but
 | M10 1,000 numbers per request; over-limit portal slowed, others unaffected | Done | `verification.db.test.ts` |
 | M11 verification data rebuilt with identical answers | Done | `webhooks-rebuild.db.test.ts` (+ certificate replay test) |
 | N1–N7 never-rules | Done (see tests named after them) | DB constraints and triggers are a second line under the service checks |
-| F3 quality team for large batches | **Not built** | — |
+| F3 quality team reviews large batches | Done | `quality.db.test.ts` |
 | F8 live updates | Partial: the console refreshes every 3 s (polling, not push) | — |
 | T7 one command | `docker compose up --build` written, **not run here (no Docker)** | — |
 
@@ -150,7 +150,8 @@ npm run typecheck && npm run build
 ```
 
 Demo users (password `SkillPass#dev1`, all `@skillpass.local`): `tc.pune`, `tc.nagpur`
-(centres), `do1.pune`, `do2.pune`, `do.nagpur` (district officers), `state`, `admin`. Sample
+(centres), `do1.pune`, `do2.pune`, `do.nagpur` (district officers), `quality` (quality team),
+`state` and `state2` (two state officers, for maker-checker), `admin`. Sample
 spreadsheets are in `demo/`.
 
 ### Test results
@@ -160,7 +161,7 @@ Results of the last run, on Windows 11 with Node 20.17 and no Docker:
 |---|---|
 | `npm run build`, `npm run typecheck` | pass (all 7 workspaces) |
 | `npm test` (unit, no infrastructure) | **143 passed**: contracts 10, service-kit 95, workflow 27, certificate 3, verification 5, notification 3 |
-| `npm run test:db` (real PostgreSQL 16, embedded) | **42 passed**: workflow 18, certificate 8, verification 12, notification 4 |
+| `npm run test:db` (real PostgreSQL 16, embedded) | **45 passed**: workflow 21, certificate 8, verification 12, notification 4 |
 | `scripts/demo.mjs` against local services + real Postgres | every step through state approval passes; stops at issuance (needs RabbitMQ) |
 | `npm run test:integration` (RabbitMQ) | **not run**: no broker on the dev machine. It fails with "infrastructure unreachable" by design |
 | `docker compose up` | **not run**: no Docker on the dev machine |
@@ -205,8 +206,6 @@ me directing scope, reviewing and deciding. How the output was checked:
 - **Not run end to end through RabbitMQ or Docker** (neither was available). Each service's
   logic is proven on real Postgres, and the AMQP code with a fake channel. First thing to do
   with Docker: `npm run test:integration` and `node scripts/demo.mjs`.
-- **F3 quality review of large batches is not implemented.** Next step: a `QUALITY_REVIEW`
-  stage when the candidate count is at or above a threshold stored per course.
 - **No eligibility override.** N3 holds trivially (ineligible candidates are never certified),
   but the state office can't override with a reason yet.
 - **Live updates are polling** (3 s), not server push. Next: SSE fed by events via Redis pub/sub.

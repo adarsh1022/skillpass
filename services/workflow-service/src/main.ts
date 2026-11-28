@@ -42,7 +42,7 @@ function main(): void {
   relay.start();
 
   // Deadlines (M9): every instance sweeps; SKIP LOCKED makes that safe.
-  configureSla({ districtHours: config.DISTRICT_SLA_HOURS, stateHours: config.STATE_SLA_HOURS });
+  configureSla({ districtHours: config.DISTRICT_SLA_HOURS, stateHours: config.STATE_SLA_HOURS, qualityMinCandidatesDefault: config.QUALITY_REVIEW_MIN_CANDIDATES });
   const sweeper = setInterval(() => {
     escalateOverdue(prisma)
       .then((n) => n > 0 && logger.warn({ escalated: n }, 'overdue batches escalated to the state office'))

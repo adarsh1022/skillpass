@@ -58,7 +58,7 @@ POST /api/v1/auth/login
 | `PUT /api/v1/batches/:id/candidates` | TC admin (own, DRAFT/RETURNED) | **raw body** spreadsheet, replaces this round's candidates |
 | `GET /api/v1/batches/:id/eligibility` | staff (scoped) | who qualifies and why (live preview, or pinned results after submit) |
 | `POST /api/v1/batches/:id/submit` | TC admin | pin ACTIVE rules, evaluate, → SUBMITTED (round n+1) |
-| `POST /api/v1/batches/:id/decisions` | DISTRICT_OFFICER (district stage), STATE_OFFICER (state stage) | `{decision: APPROVE\|RETURN\|REJECT, reason?, onBehalfOf?}` |
+| `POST /api/v1/batches/:id/decisions` | DISTRICT_OFFICER (district stage), QUALITY_OFFICER (quality stage, large batches), STATE_OFFICER (state stage) | `{decision: APPROVE\|RETURN\|REJECT, reason?, onBehalfOf?}` |
 | `GET /api/v1/queue` | staff | what is waiting for me |
 | `POST /api/v1/delegations` | DISTRICT_OFFICER | `{toEmail, endsAt, reason}`: hand the queue to a colleague |
 | `GET /api/v1/delegations` · `POST /api/v1/delegations/:id/revoke` | DISTRICT_OFFICER | list and revoke my hand-overs |

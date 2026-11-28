@@ -132,6 +132,7 @@ async function assertCanSee(tx: Tx | Db, auth: Auth, batch: BatchWithRefs): Prom
   const ok =
     auth.role === 'STATE_OFFICER' ||
     auth.role === 'SYSTEM_ADMIN' ||
+    auth.role === 'QUALITY_OFFICER' ||
     (auth.role === 'TRAINING_CENTER_ADMIN' && batch.trainingCenterId === auth.trainingCenterId) ||
     (auth.role === 'DISTRICT_OFFICER' && batch.trainingCenter.districtCode === auth.districtCode);
   if (ok) return;
@@ -157,8 +158,8 @@ async function lockBatch(tx: Tx, auth: Auth, batchId: string): Promise<BatchWith
 // ---------------------------------------------------------------- deadlines (M9)
 
 /** Stage deadlines (SLA). Configured from env in main.ts; data-driven per course is a next step. */
-const SLA = { districtHours: 48, stateHours: 24 };
-export function configureSla(s: { districtHours: number; stateHours: number }): void {
+const SLA = { districtHours: 48, stateHours: 24, qualityMinCandidatesDefault: 50 };
+export function configureSla(s: Partial<typeof SLA>): void {
   Object.assign(SLA, s);
 }
 const dueIn = (hours: number) => new Date(Date.now() + hours * 3_600_000);
@@ -375,15 +376,21 @@ export async function decide(db: Db, auth: Auth, batchId: string, decision: Deci
   return db.$transaction(async (tx) => {
     const batch = await lockBatch(tx, auth, batchId);
 
-    let stage: 'DISTRICT' | 'STATE';
+    let stage: 'DISTRICT' | 'QUALITY' | 'STATE';
     if (batch.status === 'SUBMITTED') {
       stage = 'DISTRICT';
       if (auth.role !== 'DISTRICT_OFFICER') throw HttpError.forbidden('This batch is awaiting a district officer of its district');
       if (!onBehalfOf && auth.districtCode !== batch.trainingCenter.districtCode) {
         throw HttpError.forbidden('This batch is awaiting a district officer of its district');
       }
+    } else if (batch.status === 'QUALITY_REVIEW') {
+      stage = 'QUALITY';
+      if (auth.role === 'DISTRICT_OFFICER') throw HttpError.conflict('District review of this batch is already complete');
+      if (auth.role !== 'QUALITY_OFFICER') throw HttpError.forbidden('This batch is awaiting the quality team');
+      if (onBehalfOf) throw HttpError.badRequest('Quality decisions are made in person');
     } else if (batch.status === 'DISTRICT_APPROVED') {
       stage = 'STATE';
+      if (auth.role === 'QUALITY_OFFICER') throw HttpError.conflict('Quality review of this batch is already complete');
       // A district officer who lost the approval race gets a clear answer, not "forbidden".
       if (auth.role === 'DISTRICT_OFFICER') throw HttpError.conflict('District review of this batch is already complete');
       if (auth.role !== 'STATE_OFFICER') throw HttpError.forbidden('This batch is awaiting the state office');
@@ -466,15 +473,34 @@ export async function decide(db: Db, auth: Auth, batchId: string, decision: Deci
         where: { batchId, round: batch.submissionRound, stage: 'DISTRICT', decision: 'APPROVED' },
       });
       if (approvals >= batch.requiredDistrictApprovals) {
+        // Large batch? Extra scrutiny by the quality team before the state office (F3). The
+        // threshold is part of the pinned, versioned course rules.
+        const size = await tx.candidate.count({ where: { batchId, round: batch.submissionRound } });
+        const pinned = ruleSetRulesSchema.safeParse(batch.ruleSet?.rules);
+        const threshold = (pinned.success ? pinned.data.qualityReviewMinCandidates : undefined) ?? SLA.qualityMinCandidatesDefault;
+        const next = size >= threshold ? ('QUALITY_REVIEW' as const) : ('DISTRICT_APPROVED' as const);
         await tx.batch.update({
           where: { id: batchId },
-          data: { status: 'DISTRICT_APPROVED', districtApprovedAt: now, dueAt: dueIn(SLA.stateHours), escalatedAt: null, version: { increment: 1 } },
+          data: { status: next, districtApprovedAt: now, dueAt: dueIn(SLA.stateHours), escalatedAt: null, version: { increment: 1 } },
         });
-        await audit(tx, auth, 'batch.district_approved', 'batch', batchId, { ...base, approvals, required: batch.requiredDistrictApprovals });
-        return { status: 'DISTRICT_APPROVED' as const, stage, approvals, required: batch.requiredDistrictApprovals };
+        await audit(tx, auth, 'batch.district_approved', 'batch', batchId, {
+          ...base,
+          approvals,
+          required: batch.requiredDistrictApprovals,
+          next,
+          candidates: size,
+          qualityThreshold: threshold,
+        });
+        return { status: next, stage, approvals, required: batch.requiredDistrictApprovals };
       }
       await audit(tx, auth, 'batch.district_approval_recorded', 'batch', batchId, { ...base, approvals, required: batch.requiredDistrictApprovals });
       return { status: 'SUBMITTED' as const, stage, approvals, required: batch.requiredDistrictApprovals };
+    }
+
+    if (stage === 'QUALITY') {
+      await tx.batch.update({ where: { id: batchId }, data: { status: 'DISTRICT_APPROVED', dueAt: dueIn(SLA.stateHours), escalatedAt: null, version: { increment: 1 } } });
+      await audit(tx, auth, 'batch.quality_approved', 'batch', batchId, base);
+      return { status: 'DISTRICT_APPROVED' as const, stage };
     }
 
     // Final state approval: one certification event per ELIGIBLE candidate, same transaction (outbox).
@@ -552,6 +578,9 @@ export async function myQueue(db: Db, auth: Auth) {
         coveringFor: b.trainingCenter.districtCode === auth.districtCode ? [] : covering.filter((d) => d.districtCode === b.trainingCenter.districtCode).map((d) => d.fromOfficerId),
       }));
   }
+  if (auth.role === 'QUALITY_OFFICER') {
+    return db.batch.findMany({ where: { status: 'QUALITY_REVIEW' }, include: { trainingCenter: true }, orderBy: { dueAt: 'asc' } });
+  }
   if (auth.role === 'STATE_OFFICER') {
     return db.batch.findMany({ where: { status: 'DISTRICT_APPROVED' }, include: { trainingCenter: true }, orderBy: { districtApprovedAt: 'asc' } });
   }
@@ -604,13 +633,13 @@ export async function escalateOverdue(db: Db): Promise<number> {
       UPDATE "batches" b SET "escalatedAt" = CURRENT_TIMESTAMP
       FROM (
         SELECT b2."id" FROM "batches" b2
-        WHERE b2."status" IN ('SUBMITTED', 'DISTRICT_APPROVED') AND b2."dueAt" < CURRENT_TIMESTAMP AND b2."escalatedAt" IS NULL
+        WHERE b2."status" IN ('SUBMITTED', 'QUALITY_REVIEW', 'DISTRICT_APPROVED') AND b2."dueAt" < CURRENT_TIMESTAMP AND b2."escalatedAt" IS NULL
         ORDER BY b2."dueAt" LIMIT 100 FOR UPDATE SKIP LOCKED) due, "training_centers" tc
       WHERE b."id" = due."id" AND tc."id" = b."trainingCenterId"
       RETURNING b."id", b."code", b."status"::text AS "status", b."dueAt", tc."districtCode"`;
     for (const r of rows) {
       await audit(tx, null, 'batch.escalated', 'batch', r.id, {
-        stage: r.status === 'SUBMITTED' ? 'DISTRICT' : 'STATE',
+        stage: r.status === 'SUBMITTED' ? 'DISTRICT' : r.status === 'QUALITY_REVIEW' ? 'QUALITY' : 'STATE',
         dueAt: r.dueAt.toISOString(),
         districtCode: r.districtCode,
         escalatedTo: 'STATE_OFFICER',
@@ -623,7 +652,7 @@ export async function escalateOverdue(db: Db): Promise<number> {
 /** "See what is stuck" (F4): overdue stages, oldest first. */
 export async function listStuck(db: Db) {
   const items = await db.batch.findMany({
-    where: { status: { in: ['SUBMITTED', 'DISTRICT_APPROVED'] }, dueAt: { lt: new Date() } },
+    where: { status: { in: ['SUBMITTED', 'QUALITY_REVIEW', 'DISTRICT_APPROVED'] }, dueAt: { lt: new Date() } },
     include: { trainingCenter: { select: { code: true, name: true, districtCode: true } }, approvals: true },
     orderBy: { dueAt: 'asc' },
   });
