@@ -25,7 +25,12 @@ const createBatchBody = z
   .strict()
   .refine((b) => b.endDate >= b.startDate, { message: 'endDate must not be before startDate', path: ['endDate'] });
 const decisionBody = z
-  .object({ decision: z.enum(['APPROVE', 'REJECT', 'RETURN']), reason: z.string().trim().min(3).max(1000).optional() })
+  .object({
+    decision: z.enum(['APPROVE', 'REJECT', 'RETURN']),
+    reason: z.string().trim().min(3).max(1000).optional(),
+    /** Act in the quorum slot of an absent officer who handed their queue to the caller. */
+    onBehalfOf: z.string().uuid().optional(),
+  })
   .strict()
   .refine((b) => b.decision === 'APPROVE' || !!b.reason, { message: 'A reason is required to reject or send back', path: ['reason'] });
 
@@ -60,6 +65,10 @@ export function workflowRouter(deps: { db: Db; jwtSecret: string }): Router {
       throw HttpError.badRequest('Unknown status filter');
     }
     res.json({ items: await svc.listBatches(db, req.auth!, status) });
+  });
+  // Overdue stages (M9). Declared before /batches/:id.
+  r.get('/api/v1/batches/stuck', auth, requireRole('STATE_OFFICER', 'SYSTEM_ADMIN'), async (_req, res) => {
+    res.json({ items: await svc.listStuck(db) });
   });
   r.get('/api/v1/batches/:id', ...staff, async (req, res) => {
     res.json(await svc.getBatch(db, req.auth!, uuidParam(req.params.id)));
@@ -100,10 +109,24 @@ export function workflowRouter(deps: { db: Db; jwtSecret: string }): Router {
   // ---- officer decisions (F2, F4)
   r.post('/api/v1/batches/:id/decisions', auth, requireRole('DISTRICT_OFFICER', 'STATE_OFFICER'), async (req, res) => {
     const body = decisionBody.parse(req.body);
-    res.json(await svc.decide(db, req.auth!, uuidParam(req.params.id), body.decision, body.reason));
+    res.json(await svc.decide(db, req.auth!, uuidParam(req.params.id), body.decision, body.reason, body.onBehalfOf));
   });
   r.get('/api/v1/queue', ...staff, async (req, res) => {
     res.json({ items: await svc.myQueue(db, req.auth!) });
+  });
+
+  // ---- hand-overs (F2, M9, N1)
+  const delegationBody = z.object({ toEmail: z.string().email(), endsAt: z.string().datetime({ offset: true }), reason: z.string().trim().min(3).max(500) }).strict();
+  r.post('/api/v1/delegations', auth, requireRole('DISTRICT_OFFICER'), async (req, res) => {
+    res.status(201).json(await svc.createDelegation(db, req.auth!, delegationBody.parse(req.body)));
+  });
+  r.get('/api/v1/delegations', auth, requireRole('DISTRICT_OFFICER'), async (req, res) => {
+    res.json(await svc.listDelegations(db, req.auth!));
+  });
+  r.post('/api/v1/delegations/:id/revoke', auth, requireRole('DISTRICT_OFFICER'), async (req, res) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) throw HttpError.notFound('Hand-over not found');
+    res.json(await svc.revokeDelegation(db, req.auth!, id.data));
   });
 
   // ---- audit (N7)

@@ -14,6 +14,7 @@ import { SERVICE_NAME, createApp } from './app';
 import { prismaUserStore } from './auth/users';
 import { envSchema } from './config';
 import { createPrismaClient } from './db';
+import { configureSla, escalateOverdue } from './workflow/service';
 
 function main(): void {
   const config = loadConfig(envSchema);
@@ -40,6 +41,15 @@ function main(): void {
   const relay = createOutboxRelay({ db: prisma, amqp, logger, config });
   relay.start();
 
+  // Deadlines (M9): every instance sweeps; SKIP LOCKED makes that safe.
+  configureSla({ districtHours: config.DISTRICT_SLA_HOURS, stateHours: config.STATE_SLA_HOURS });
+  const sweeper = setInterval(() => {
+    escalateOverdue(prisma)
+      .then((n) => n > 0 && logger.warn({ escalated: n }, 'overdue batches escalated to the state office'))
+      .catch((err: unknown) => logger.warn({ err }, 'escalation sweep failed'));
+  }, config.ESCALATION_SWEEP_INTERVAL_MS);
+  sweeper.unref();
+
   const app = createApp({
     logger,
     readinessChecks: {
@@ -64,6 +74,7 @@ function main(): void {
 
   registerGracefulShutdown(logger, [
     ['http', () => closeHttpServer(server)],
+    ['escalation', async () => clearInterval(sweeper)],
     ['outbox-relay', () => relay.stop()],
     ['rabbitmq', () => amqp.close()],
     ['postgres', () => prisma.$disconnect()],

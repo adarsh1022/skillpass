@@ -277,8 +277,11 @@ function StateOffice({ s }: { s: Session }) {
   const [rules, setRules] = useState({ courseCode: 'ELEC-101', minAttendancePct: 75, minAssessmentScore: 40, requirePracticalPass: true });
   const [r, setR] = useState<{ ok: boolean; status: number; data: Json } | null>(null);
   const [key, setKey] = useState('');
+  const [stuck] = usePoll(() => api('/svc/workflow/api/v1/batches/stuck', { token: s.token }).then((r) => (r.data.items ?? []) as Json[]), [s.token]);
   return (
     <div className="card">
+      <h3 className={(stuck?.length ?? 0) > 0 ? 'bad' : ''}>Overdue / escalated batches ({stuck?.length ?? 0})</h3>
+      <table><tbody>{(stuck ?? []).map((b) => <tr key={String(b.id)}><td>{String(b.code)}</td><td>{String(b.status)}</td><td>{String((b.trainingCenter as Json).districtCode)}</td><td>{String(b.overdueHours)} h overdue</td><td>{b.escalatedAt ? 'escalated' : ''}</td><td>{String(b.approvalsThisRound)}/{String(b.required)} approvals</td></tr>)}</tbody></table>
       <h3>Pending certificate changes (maker-checker)</h3>
       <table>
         <tbody>{(reqs ?? []).map((q) => (

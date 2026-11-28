@@ -107,14 +107,42 @@ export async function listRuleSets(db: Db, courseCode: string) {
 const batchInclude = { trainingCenter: true, course: true, ruleSet: true } as const;
 type BatchWithRefs = Prisma.BatchGetPayload<{ include: typeof batchInclude }>;
 
+interface ActiveDelegation {
+  id: string;
+  fromOfficerId: string;
+  role: string;
+  districtCode: string | null;
+  endsAt: Date;
+}
+
+/**
+ * Hand-overs in force RIGHT NOW, judged by database time at the moment of acting. An ended or
+ * revoked hand-over simply isn't returned, so it can never authorise anything (N1).
+ */
+async function activeDelegationsTo(tx: Tx | Db, userId: string): Promise<ActiveDelegation[]> {
+  return tx.$queryRaw<ActiveDelegation[]>`
+    SELECT d."id", d."fromOfficerId", u."role"::text AS "role", u."districtCode", d."endsAt"
+    FROM "delegations" d JOIN "users" u ON u."id" = d."fromOfficerId"
+    WHERE d."toOfficerId" = ${userId}::uuid AND d."revokedAt" IS NULL AND u."active"
+      AND d."startsAt" <= CURRENT_TIMESTAMP AND d."endsAt" > CURRENT_TIMESTAMP`;
+}
+
 /** Out-of-scope batches are reported as 404, so callers can't probe which batches exist. */
-function assertCanSee(auth: Auth, batch: BatchWithRefs): void {
+async function assertCanSee(tx: Tx | Db, auth: Auth, batch: BatchWithRefs): Promise<void> {
   const ok =
     auth.role === 'STATE_OFFICER' ||
     auth.role === 'SYSTEM_ADMIN' ||
     (auth.role === 'TRAINING_CENTER_ADMIN' && batch.trainingCenterId === auth.trainingCenterId) ||
     (auth.role === 'DISTRICT_OFFICER' && batch.trainingCenter.districtCode === auth.districtCode);
-  if (!ok) throw HttpError.notFound('Batch not found');
+  if (ok) return;
+  if (auth.role === 'DISTRICT_OFFICER') {
+    // Covering for an absent officer of another district (active hand-over only).
+    const covering = (await activeDelegationsTo(tx, auth.sub)).some(
+      (d) => d.role === 'DISTRICT_OFFICER' && d.districtCode === batch.trainingCenter.districtCode,
+    );
+    if (covering) return;
+  }
+  throw HttpError.notFound('Batch not found');
 }
 
 /** Locks the batch row for the rest of the transaction: all transitions of one batch serialise. */
@@ -122,9 +150,18 @@ async function lockBatch(tx: Tx, auth: Auth, batchId: string): Promise<BatchWith
   await tx.$queryRaw`SELECT id FROM batches WHERE id = ${batchId}::uuid FOR UPDATE`;
   const batch = await tx.batch.findUnique({ where: { id: batchId }, include: batchInclude });
   if (!batch) throw HttpError.notFound('Batch not found');
-  assertCanSee(auth, batch);
+  await assertCanSee(tx, auth, batch);
   return batch;
 }
+
+// ---------------------------------------------------------------- deadlines (M9)
+
+/** Stage deadlines (SLA). Configured from env in main.ts; data-driven per course is a next step. */
+const SLA = { districtHours: 48, stateHours: 24 };
+export function configureSla(s: { districtHours: number; stateHours: number }): void {
+  Object.assign(SLA, s);
+}
+const dueIn = (hours: number) => new Date(Date.now() + hours * 3_600_000);
 
 function assertOwnCentre(auth: Auth, batch: BatchWithRefs): void {
   if (auth.role !== 'TRAINING_CENTER_ADMIN' || batch.trainingCenterId !== auth.trainingCenterId) {
@@ -218,7 +255,7 @@ const toFacts = (c: { attendancePct: Prisma.Decimal; assessmentScore: Prisma.Dec
 export async function eligibility(db: Db, auth: Auth, batchId: string) {
   const batch = await db.batch.findUnique({ where: { id: batchId }, include: batchInclude });
   if (!batch) throw HttpError.notFound('Batch not found');
-  assertCanSee(auth, batch);
+  await assertCanSee(db, auth, batch);
 
   if (isEditable(batch.status)) {
     const ruleSet = await db.courseRuleSet.findFirst({ where: { courseCode: batch.courseCode, status: 'ACTIVE' } });
@@ -303,6 +340,8 @@ export async function submitBatch(db: Db, auth: Auth, batchId: string) {
       where: { id: batchId },
       data: {
         status: 'SUBMITTED',
+        dueAt: dueIn(SLA.districtHours),
+        escalatedAt: null,
         ruleSetId: ruleSet.id,
         submissionRound: round,
         submittedAt: new Date(),
@@ -332,14 +371,15 @@ const DECISION_TO_DB = { APPROVE: 'APPROVED', REJECT: 'REJECTED', RETURN: 'RETUR
  * the transition to DISTRICT_APPROVED happens exactly once, when the k-th distinct approval
  * lands. A step that is not the caller's is refused (N1).
  */
-export async function decide(db: Db, auth: Auth, batchId: string, decision: Decision, reason: string | undefined) {
+export async function decide(db: Db, auth: Auth, batchId: string, decision: Decision, reason: string | undefined, onBehalfOf?: string) {
   return db.$transaction(async (tx) => {
     const batch = await lockBatch(tx, auth, batchId);
 
     let stage: 'DISTRICT' | 'STATE';
     if (batch.status === 'SUBMITTED') {
       stage = 'DISTRICT';
-      if (auth.role !== 'DISTRICT_OFFICER' || auth.districtCode !== batch.trainingCenter.districtCode) {
+      if (auth.role !== 'DISTRICT_OFFICER') throw HttpError.forbidden('This batch is awaiting a district officer of its district');
+      if (!onBehalfOf && auth.districtCode !== batch.trainingCenter.districtCode) {
         throw HttpError.forbidden('This batch is awaiting a district officer of its district');
       }
     } else if (batch.status === 'DISTRICT_APPROVED') {
@@ -347,8 +387,21 @@ export async function decide(db: Db, auth: Auth, batchId: string, decision: Deci
       // A district officer who lost the approval race gets a clear answer, not "forbidden".
       if (auth.role === 'DISTRICT_OFFICER') throw HttpError.conflict('District review of this batch is already complete');
       if (auth.role !== 'STATE_OFFICER') throw HttpError.forbidden('This batch is awaiting the state office');
+      if (onBehalfOf) throw HttpError.badRequest('State decisions are made in person');
     } else {
       throw HttpError.conflict(`Batch is ${batch.status}; no decision is pending`);
+    }
+
+    // Acting on behalf of an absent officer requires a hand-over in force NOW (N1).
+    let officerId = auth.sub;
+    let delegationId: string | null = null;
+    if (onBehalfOf && onBehalfOf !== auth.sub) {
+      const d = (await activeDelegationsTo(tx, auth.sub)).find(
+        (x) => x.fromOfficerId === onBehalfOf && x.role === 'DISTRICT_OFFICER' && x.districtCode === batch.trainingCenter.districtCode,
+      );
+      if (!d) throw HttpError.forbidden('No hand-over from that officer is in force for this district (it may have ended or been revoked)');
+      officerId = onBehalfOf;
+      delegationId = d.id;
     }
 
     let approval;
@@ -358,20 +411,29 @@ export async function decide(db: Db, auth: Auth, batchId: string, decision: Deci
           batchId,
           round: batch.submissionRound,
           stage,
-          officerId: auth.sub,
+          officerId,
+          actedById: auth.sub,
           decision: DECISION_TO_DB[decision],
           comment: reason ?? null,
         },
       });
     } catch (err) {
-      if (isUniqueViolation(err)) throw HttpError.conflict('You have already decided on this batch in this round');
+      if (isUniqueViolation(err)) {
+        throw HttpError.conflict('Already decided in this round (each officer counts once, in person or through a hand-over)');
+      }
       throw err;
     }
     const now = new Date();
-    const base = { round: batch.submissionRound, stage, approvalId: approval.id, ruleSetVersion: batch.ruleSet?.version ?? null };
+    const base = {
+      round: batch.submissionRound,
+      stage,
+      approvalId: approval.id,
+      ruleSetVersion: batch.ruleSet?.version ?? null,
+      ...(delegationId ? { onBehalfOf: officerId, delegationId } : {}),
+    };
 
     if (decision === 'RETURN') {
-      await tx.batch.update({ where: { id: batchId }, data: { status: 'RETURNED', decisionReason: reason, version: { increment: 1 } } });
+      await tx.batch.update({ where: { id: batchId }, data: { status: 'RETURNED', decisionReason: reason, dueAt: null, escalatedAt: null, version: { increment: 1 } } });
       await audit(tx, auth, 'batch.returned', 'batch', batchId, { ...base, reason });
       return { status: 'RETURNED' as const, stage };
     }
@@ -379,7 +441,7 @@ export async function decide(db: Db, auth: Auth, batchId: string, decision: Deci
     if (decision === 'REJECT') {
       await tx.batch.update({
         where: { id: batchId },
-        data: { status: 'REJECTED', rejectedAt: now, rejectionReason: reason, decisionReason: reason, version: { increment: 1 } },
+        data: { status: 'REJECTED', rejectedAt: now, rejectionReason: reason, decisionReason: reason, dueAt: null, escalatedAt: null, version: { increment: 1 } },
       });
       await enqueueEvent(
         tx,
@@ -406,7 +468,7 @@ export async function decide(db: Db, auth: Auth, batchId: string, decision: Deci
       if (approvals >= batch.requiredDistrictApprovals) {
         await tx.batch.update({
           where: { id: batchId },
-          data: { status: 'DISTRICT_APPROVED', districtApprovedAt: now, version: { increment: 1 } },
+          data: { status: 'DISTRICT_APPROVED', districtApprovedAt: now, dueAt: dueIn(SLA.stateHours), escalatedAt: null, version: { increment: 1 } },
         });
         await audit(tx, auth, 'batch.district_approved', 'batch', batchId, { ...base, approvals, required: batch.requiredDistrictApprovals });
         return { status: 'DISTRICT_APPROVED' as const, stage, approvals, required: batch.requiredDistrictApprovals };
@@ -447,7 +509,7 @@ export async function decide(db: Db, auth: Auth, batchId: string, decision: Deci
         { aggregateId: e.candidateId },
       );
     }
-    await tx.batch.update({ where: { id: batchId }, data: { status: 'STATE_APPROVED', stateApprovedAt: now, version: { increment: 1 } } });
+    await tx.batch.update({ where: { id: batchId }, data: { status: 'STATE_APPROVED', stateApprovedAt: now, dueAt: null, escalatedAt: null, version: { increment: 1 } } });
     await audit(tx, auth, 'batch.state_approved', 'batch', batchId, { ...base, certificationsRequested: evaluations.length });
     return { status: 'STATE_APPROVED' as const, stage, certificationsRequested: evaluations.length };
   }, TX_OPTS);
@@ -473,13 +535,22 @@ export async function listBatches(db: Db, auth: Auth, status?: string) {
 /** What is waiting for the caller (F2 "see what is waiting for them"). */
 export async function myQueue(db: Db, auth: Auth) {
   if (auth.role === 'DISTRICT_OFFICER') {
+    // My district, plus districts of officers I am covering for (hand-over in force now).
+    const covering = (await activeDelegationsTo(db, auth.sub)).filter((d) => d.role === 'DISTRICT_OFFICER');
+    const districts = [...new Set([auth.districtCode ?? '', ...covering.map((d) => d.districtCode ?? '')])];
     const batches = await db.batch.findMany({
-      where: { status: 'SUBMITTED', trainingCenter: { districtCode: auth.districtCode ?? '' } },
+      where: { status: 'SUBMITTED', trainingCenter: { districtCode: { in: districts } } },
       include: { trainingCenter: true, approvals: true },
-      orderBy: { submittedAt: 'asc' },
+      orderBy: [{ dueAt: 'asc' }, { submittedAt: 'asc' }],
     });
-    // Not yet decided by me in the current round.
-    return batches.filter((b) => !b.approvals.some((a) => a.round === b.submissionRound && a.stage === 'DISTRICT' && a.officerId === auth.sub));
+    // Not yet decided by me (in person or as a delegate) in the current round.
+    return batches
+      .filter((b) => !b.approvals.some((a) => a.round === b.submissionRound && a.stage === 'DISTRICT' && a.actedById === auth.sub))
+      .map((b) => ({
+        ...b,
+        overdue: !!b.dueAt && b.dueAt < new Date(),
+        coveringFor: b.trainingCenter.districtCode === auth.districtCode ? [] : covering.filter((d) => d.districtCode === b.trainingCenter.districtCode).map((d) => d.fromOfficerId),
+      }));
   }
   if (auth.role === 'STATE_OFFICER') {
     return db.batch.findMany({ where: { status: 'DISTRICT_APPROVED' }, include: { trainingCenter: true }, orderBy: { districtApprovedAt: 'asc' } });
@@ -497,7 +568,7 @@ export async function myQueue(db: Db, auth: Auth) {
 export async function getBatch(db: Db, auth: Auth, batchId: string) {
   const batch = await db.batch.findUnique({ where: { id: batchId }, include: batchInclude });
   if (!batch) throw HttpError.notFound('Batch not found');
-  assertCanSee(auth, batch);
+  await assertCanSee(db, auth, batch);
   const [approvals, auditTrail, candidateCount] = await Promise.all([
     db.batchApproval.findMany({
       where: { batchId },
@@ -518,4 +589,91 @@ export async function getBatch(db: Db, auth: Auth, batchId: string) {
 export async function listAudit(db: Db, entityType: string, entityId: string) {
   const rows = await db.auditEvent.findMany({ where: { entityType, entityId }, orderBy: { id: 'asc' } });
   return rows.map((a) => ({ ...a, id: a.id.toString() }));
+}
+
+// ---------------------------------------------------------------- escalation sweeper (M9)
+
+/**
+ * Marks every batch whose stage deadline has passed as escalated (once per stage), with an audit
+ * row, so the state office sees it in GET /batches/stuck without anyone having to chase it.
+ * Safe to run on every instance at once: rows are claimed with FOR UPDATE SKIP LOCKED.
+ */
+export async function escalateOverdue(db: Db): Promise<number> {
+  return db.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<Array<{ id: string; code: string; status: string; dueAt: Date; districtCode: string }>>`
+      UPDATE "batches" b SET "escalatedAt" = CURRENT_TIMESTAMP
+      FROM (
+        SELECT b2."id" FROM "batches" b2
+        WHERE b2."status" IN ('SUBMITTED', 'DISTRICT_APPROVED') AND b2."dueAt" < CURRENT_TIMESTAMP AND b2."escalatedAt" IS NULL
+        ORDER BY b2."dueAt" LIMIT 100 FOR UPDATE SKIP LOCKED) due, "training_centers" tc
+      WHERE b."id" = due."id" AND tc."id" = b."trainingCenterId"
+      RETURNING b."id", b."code", b."status"::text AS "status", b."dueAt", tc."districtCode"`;
+    for (const r of rows) {
+      await audit(tx, null, 'batch.escalated', 'batch', r.id, {
+        stage: r.status === 'SUBMITTED' ? 'DISTRICT' : 'STATE',
+        dueAt: r.dueAt.toISOString(),
+        districtCode: r.districtCode,
+        escalatedTo: 'STATE_OFFICER',
+      });
+    }
+    return rows.length;
+  }, TX_OPTS);
+}
+
+/** "See what is stuck" (F4): overdue stages, oldest first. */
+export async function listStuck(db: Db) {
+  const items = await db.batch.findMany({
+    where: { status: { in: ['SUBMITTED', 'DISTRICT_APPROVED'] }, dueAt: { lt: new Date() } },
+    include: { trainingCenter: { select: { code: true, name: true, districtCode: true } }, approvals: true },
+    orderBy: { dueAt: 'asc' },
+  });
+  return items.map((b) => ({
+    id: b.id,
+    code: b.code,
+    status: b.status,
+    trainingCenter: b.trainingCenter,
+    dueAt: b.dueAt,
+    escalatedAt: b.escalatedAt,
+    overdueHours: Math.round(((Date.now() - (b.dueAt?.getTime() ?? Date.now())) / 3_600_000) * 10) / 10,
+    approvalsThisRound: b.approvals.filter((a) => a.round === b.submissionRound && a.decision === 'APPROVED').length,
+    required: b.requiredDistrictApprovals,
+  }));
+}
+
+// ---------------------------------------------------------------- hand-overs (F2, M9, N1)
+
+export async function createDelegation(db: Db, auth: Auth, input: { toEmail: string; endsAt: string; reason: string }) {
+  if (auth.role !== 'DISTRICT_OFFICER') throw HttpError.forbidden('Only district officers hand over their queue');
+  const endsAt = new Date(input.endsAt);
+  if (Number.isNaN(endsAt.getTime()) || endsAt.getTime() <= Date.now()) throw HttpError.badRequest('endsAt must be in the future');
+  if (endsAt.getTime() - Date.now() > 31 * 86_400_000) throw HttpError.badRequest('A hand-over lasts at most 31 days');
+  return db.$transaction(async (tx) => {
+    const to = await tx.user.findUnique({ where: { email: input.toEmail.toLowerCase() } });
+    if (!to || !to.active || to.role !== 'DISTRICT_OFFICER') throw HttpError.badRequest('The colleague must be an active district officer');
+    if (to.id === auth.sub) throw HttpError.badRequest('You cannot hand over to yourself');
+    const d = await tx.delegation.create({ data: { fromOfficerId: auth.sub, toOfficerId: to.id, endsAt, reason: input.reason } });
+    await audit(tx, auth, 'delegation.created', 'user', auth.sub, { delegationId: d.id, to: to.id, endsAt: endsAt.toISOString(), reason: input.reason });
+    return d;
+  }, TX_OPTS);
+}
+
+export async function listDelegations(db: Db, auth: Auth) {
+  const include = { fromOfficer: { select: { email: true, fullName: true, districtCode: true } }, toOfficer: { select: { email: true, fullName: true, districtCode: true } } };
+  const [given, received] = await Promise.all([
+    db.delegation.findMany({ where: { fromOfficerId: auth.sub }, include, orderBy: { createdAt: 'desc' } }),
+    db.delegation.findMany({ where: { toOfficerId: auth.sub }, include, orderBy: { createdAt: 'desc' } }),
+  ]);
+  const active = (d: { revokedAt: Date | null; startsAt: Date; endsAt: Date }) => !d.revokedAt && d.startsAt <= new Date() && d.endsAt > new Date();
+  return { given: given.map((d) => ({ ...d, active: active(d) })), received: received.map((d) => ({ ...d, active: active(d) })) };
+}
+
+export async function revokeDelegation(db: Db, auth: Auth, id: string) {
+  return db.$transaction(async (tx) => {
+    const d = await tx.delegation.findUnique({ where: { id } });
+    if (!d || d.fromOfficerId !== auth.sub) throw HttpError.notFound('Hand-over not found');
+    if (d.revokedAt) return d;
+    const updated = await tx.delegation.update({ where: { id }, data: { revokedAt: new Date() } });
+    await audit(tx, auth, 'delegation.revoked', 'user', auth.sub, { delegationId: id });
+    return updated;
+  }, TX_OPTS);
 }

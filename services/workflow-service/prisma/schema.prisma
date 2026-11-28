@@ -85,6 +85,8 @@ model User {
 
   trainingCenter TrainingCenter? @relation(fields: [trainingCenterId], references: [id])
   approvals      BatchApproval[]
+  delegationsOut Delegation[]    @relation("DelegationFrom")
+  delegationsIn  Delegation[]    @relation("DelegationTo")
 
   @@map("users")
 }
@@ -142,6 +144,9 @@ model Batch {
   submissionRound           Int         @default(0)
   /// reason of the last return/reject decision, shown to the centre
   decisionReason            String?
+  /// deadline of the current stage (SLA); overdue batches are escalated
+  dueAt                     DateTime?   @db.Timestamptz(3)
+  escalatedAt               DateTime?   @db.Timestamptz(3)
   /// optimistic concurrency: every state transition is UPDATE ... WHERE version = $expected
   version                   Int         @default(1)
   createdAt                 DateTime    @default(now()) @db.Timestamptz(3)
@@ -156,6 +161,7 @@ model Batch {
 
   @@index([status])
   @@index([trainingCenterId])
+  @@index([status, dueAt])
   @@map("batches")
 }
 
@@ -211,12 +217,15 @@ model BatchApproval {
   decision  ApprovalDecision
   comment   String?
   round     Int              @default(1)
+  /// the human who acted (= officerId, or a delegate acting on behalf of officerId)
+  actedById String           @db.Uuid
   createdAt DateTime         @default(now()) @db.Timestamptz(3)
 
   batch   Batch @relation(fields: [batchId], references: [id])
   officer User  @relation(fields: [officerId], references: [id])
 
   @@unique([batchId, round, stage, officerId])
+  @@unique([batchId, round, stage, actedById])
   @@map("batch_approvals")
 }
 
@@ -253,4 +262,23 @@ model OutboxEvent {
 
   @@index([publishedAt, createdAt])
   @@map("outbox_events")
+}
+
+/// An officer hands their queue to a colleague for a period. Checked at action time (N1).
+model Delegation {
+  id            String    @id @default(uuid()) @db.Uuid
+  fromOfficerId String    @db.Uuid
+  toOfficerId   String    @db.Uuid
+  reason        String
+  startsAt      DateTime  @default(now()) @db.Timestamptz(3)
+  endsAt        DateTime  @db.Timestamptz(3)
+  revokedAt     DateTime? @db.Timestamptz(3)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+
+  fromOfficer User @relation("DelegationFrom", fields: [fromOfficerId], references: [id])
+  toOfficer   User @relation("DelegationTo", fields: [toOfficerId], references: [id])
+
+  @@index([toOfficerId])
+  @@index([fromOfficerId])
+  @@map("delegations")
 }
