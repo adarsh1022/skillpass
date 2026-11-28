@@ -1,4 +1,4 @@
-import { queuesOwnedBy } from '@skillpass/contracts';
+import { QUEUES, queuesOwnedBy } from '@skillpass/contracts';
 import {
   AmqpClient,
   assertConsumerQueue,
@@ -6,13 +6,17 @@ import {
   closeHttpServer,
   createLogger,
   createOutboxRelay,
+  idempotentHandler,
   installProcessErrorHandlers,
   loadConfig,
   registerGracefulShutdown,
+  startConsumer,
 } from '@skillpass/service-kit';
 import { SERVICE_NAME, createApp } from './app';
 import { envSchema } from './config';
 import { createPrismaClient } from './db';
+import { Dispatcher, createNotificationFromEvent } from './delivery/dispatcher';
+import { MockProvider } from './delivery/providers';
 
 function main(): void {
   const config = loadConfig(envSchema);
@@ -28,19 +32,48 @@ function main(): void {
     connectionName: SERVICE_NAME,
     onConnected: async (channel) => {
       await assertEventsExchange(channel);
-      // Owned queues are declared now so events published before consumers exist are retained,
-      // not dropped. The consumer (service-kit startConsumer + idempotentHandler) attaches here
-      // together with its business logic (docs/ROADMAP.md M3/M5). Attaching it earlier would
-      // ack and inbox-claim real events without processing them.
       for (const q of ownedQueues) await assertConsumerQueue(channel, q);
+      // Consumer only records the notification (fast, idempotent); the dispatcher sends it.
+      await startConsumer({
+        channel,
+        queue: QUEUES.notificationDispatch,
+        logger,
+        handler: idempotentHandler({
+          db: prisma,
+          consumer: QUEUES.notificationDispatch.name,
+          handle: async (event, tx, ctx) => {
+            const created = await createNotificationFromEvent(tx, event, config.CERTIFICATE_DOWNLOAD_BASE_URL);
+            ctx.logger.info({ created }, 'notification recorded');
+          },
+        }),
+      });
     },
   });
   amqp.start();
 
-  // Transactional outbox relay (ADR-004): publishes outbox_events with publisher confirms.
-  // Idle until this service writes events (business logic lands in a later milestone).
   const relay = createOutboxRelay({ db: prisma, amqp, logger, config });
   relay.start();
+
+  // Stand-in gateways (no real accounts exist). They fail, time out, report late and go offline
+  // according to MOCK_* settings, so the fallback and retry paths run in every demo.
+  const providers = {
+    WHATSAPP: new MockProvider('WHATSAPP', { failure: config.MOCK_WHATSAPP_FAILURE, timeout: config.MOCK_WHATSAPP_TIMEOUT, offline: config.MOCK_WHATSAPP_OFFLINE }),
+    SMS: new MockProvider('SMS', { failure: config.MOCK_SMS_FAILURE, timeout: config.MOCK_SMS_TIMEOUT, offline: config.MOCK_SMS_OFFLINE }),
+  };
+  const dispatcher = new Dispatcher({
+    db: prisma,
+    providers,
+    logger: logger.child({ component: 'dispatcher' }),
+    pollIntervalMs: config.DISPATCH_POLL_INTERVAL_MS,
+    policy: {
+      whatsappMaxAttempts: config.WHATSAPP_MAX_ATTEMPTS,
+      smsMaxAttempts: config.SMS_MAX_ATTEMPTS,
+      retryBaseDelayMs: config.RETRY_BASE_DELAY_MS,
+      providerTimeoutMs: config.PROVIDER_TIMEOUT_MS,
+      leaseMs: 60_000,
+    },
+  });
+  dispatcher.start();
 
   const app = createApp({
     logger,
@@ -51,6 +84,7 @@ function main(): void {
       },
     },
     optionalReadinessChecks: { outbox: relay.healthCheck },
+    api: { db: prisma, jwtSecret: config.JWT_SECRET },
   });
 
   const server = app.listen(config.PORT, (err?: Error) => {
@@ -63,6 +97,7 @@ function main(): void {
 
   registerGracefulShutdown(logger, [
     ['http', () => closeHttpServer(server)],
+    ['dispatcher', () => dispatcher.stop()],
     ['outbox-relay', () => relay.stop()],
     ['rabbitmq', () => amqp.close()],
     ['postgres', () => prisma.$disconnect()],
