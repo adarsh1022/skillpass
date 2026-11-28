@@ -38,6 +38,8 @@ enum BatchStatus {
   SUBMITTED
   DISTRICT_APPROVED
   STATE_APPROVED
+  /// sent back to the centre with a reason; editable and resubmittable (new round)
+  RETURNED
   REJECTED
 }
 
@@ -49,6 +51,7 @@ enum ApprovalStage {
 enum ApprovalDecision {
   APPROVED
   REJECTED
+  RETURNED
 }
 
 model TrainingCenter {
@@ -135,6 +138,10 @@ model Batch {
   stateApprovedAt           DateTime?   @db.Timestamptz(3)
   rejectedAt                DateTime?   @db.Timestamptz(3)
   rejectionReason           String?
+  /// 0 = never submitted; incremented by every submit
+  submissionRound           Int         @default(0)
+  /// reason of the last return/reject decision, shown to the centre
+  decisionReason            String?
   /// optimistic concurrency: every state transition is UPDATE ... WHERE version = $expected
   version                   Int         @default(1)
   createdAt                 DateTime    @default(now()) @db.Timestamptz(3)
@@ -159,17 +166,19 @@ model Candidate {
   fullName        String
   /// E.164
   phone           String
-  dateOfBirth     DateTime @db.Date
+  dateOfBirth     DateTime? @db.Date
   attendancePct   Decimal  @db.Decimal(5, 2)
   assessmentScore Decimal  @db.Decimal(5, 2)
   practicalPassed Boolean  @default(false)
+  /// submission round this row belongs to
+  round           Int      @default(1)
   createdAt       DateTime @default(now()) @db.Timestamptz(3)
   updatedAt       DateTime @updatedAt @db.Timestamptz(3)
 
   batch      Batch                  @relation(fields: [batchId], references: [id])
   evaluation EligibilityEvaluation?
 
-  @@unique([batchId, enrollmentNo])
+  @@unique([batchId, round, enrollmentNo])
   @@map("candidates")
 }
 
@@ -201,12 +210,13 @@ model BatchApproval {
   officerId String           @db.Uuid
   decision  ApprovalDecision
   comment   String?
+  round     Int              @default(1)
   createdAt DateTime         @default(now()) @db.Timestamptz(3)
 
   batch   Batch @relation(fields: [batchId], references: [id])
   officer User  @relation(fields: [officerId], references: [id])
 
-  @@unique([batchId, stage, officerId])
+  @@unique([batchId, round, stage, officerId])
   @@map("batch_approvals")
 }
 

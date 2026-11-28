@@ -51,6 +51,7 @@ function main(): void {
     // A failing relay must not block approvals: that is the point of the outbox. Report only.
     optionalReadinessChecks: { outbox: relay.healthCheck },
     auth: { users: prismaUserStore(prisma), jwtSecret: config.JWT_SECRET, tokenTtlSeconds: config.JWT_TTL_SECONDS },
+    db: prisma,
   });
 
   const server = app.listen(config.PORT, (err?: Error) => {

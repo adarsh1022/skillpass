@@ -10,3 +10,4 @@ coverage/
 
 # Third-party assignment brief: kept locally, not published with the repo
 docs/*.pdf
+.data/

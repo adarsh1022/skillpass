@@ -31,6 +31,11 @@
     "dev:certificate": "npm run dev -w @skillpass/certificate-service",
     "dev:verification": "npm run dev -w @skillpass/verification-service",
     "dev:notification": "npm run dev -w @skillpass/notification-service",
-    "dev:web": "npm run dev -w @skillpass/web"
+    "dev:web": "npm run dev -w @skillpass/web",
+    "test:db": "npm run test:db --workspaces --if-present",
+    "db:local": "tsx scripts/postgres.mts"
+  },
+  "devDependencies": {
+    "embedded-postgres": "16.16.0-beta.19"
   }
 }

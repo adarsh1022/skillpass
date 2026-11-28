@@ -35,6 +35,11 @@ const USERS: SeedUser[] = [
   { email: 'state@skillpass.local', fullName: 'State Officer', role: 'STATE_OFFICER' },
 ];
 
+const DEMO_COURSES = [
+  { code: 'ELEC-101', name: 'Electrician Level 1', rules: { minAttendancePct: 75, minAssessmentScore: 40, requirePracticalPass: true } },
+  { code: 'TAIL-101', name: 'Tailoring Basics', rules: { minAttendancePct: 70, minAssessmentScore: 35, requirePracticalPass: false } },
+];
+
 async function seed(): Promise<void> {
   const logger = createLogger({ service: 'workflow-seed' });
   if (process.env.NODE_ENV === 'production' && process.env.SEED_ALLOW_PRODUCTION !== 'true') {
@@ -68,6 +73,19 @@ async function seed(): Promise<void> {
           active: true,
         };
         await tx.user.upsert({ where: { email: u.email.toLowerCase() }, create: { email: u.email.toLowerCase(), ...data }, update: data });
+      }
+
+      // Demo course with an ACTIVE v1 rule set (only if the course has no rules yet: the state
+      // office owns later versions, re-seeding must not create new ones).
+      const state = await tx.user.findUniqueOrThrow({ where: { email: 'state@skillpass.local' } });
+      for (const course of DEMO_COURSES) {
+        await tx.course.upsert({ where: { code: course.code }, create: { code: course.code, name: course.name }, update: { name: course.name } });
+        const hasRules = await tx.courseRuleSet.count({ where: { courseCode: course.code } });
+        if (hasRules === 0) {
+          await tx.courseRuleSet.create({
+            data: { courseCode: course.code, version: 1, status: 'ACTIVE', rules: course.rules, createdById: state.id, activatedAt: new Date() },
+          });
+        }
       }
     });
     logger.info(
