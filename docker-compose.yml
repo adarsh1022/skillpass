@@ -1,10 +1,9 @@
 # Infrastructure:   docker compose up -d postgres redis rabbitmq   (or: npm run infra:up)
-# Full stack:       docker compose --profile apps up -d --build
+# Full stack:       docker compose up --build        (infra + migrations + demo seed + 4 services + web on :8080)
 # Reset all data:   docker compose down -v
 name: skillpass
 
 x-service-defaults: &service-defaults
-  profiles: ["apps"]
   restart: unless-stopped
   depends_on:
     postgres: { condition: service_healthy }
@@ -61,6 +60,8 @@ services:
       DATABASE_URL: postgresql://workflow_svc:workflow_dev_pw@postgres:5432/skillpass_workflow
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-skillpass}:${RABBITMQ_PASSWORD:-skillpass}@rabbitmq:5672
       JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-0123456789abcdef0123}
+      SEED_ALLOW_PRODUCTION: "true"   # demo data on first start (idempotent)
+    command: ["sh", "-c", "npx prisma migrate deploy && node dist/scripts/seed.js && exec node dist/main.js"]
     ports: ["4001:4001"]
 
   certificate-service:
@@ -72,7 +73,7 @@ services:
       DATABASE_URL: postgresql://certificate_svc:certificate_dev_pw@postgres:5432/skillpass_certificate
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-skillpass}:${RABBITMQ_PASSWORD:-skillpass}@rabbitmq:5672
       JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-0123456789abcdef0123}
-      PUBLIC_VERIFY_BASE_URL: http://localhost:5173/verify
+      PUBLIC_VERIFY_BASE_URL: http://localhost:8080/verify
     ports: ["4002:4002"]
 
   verification-service:
@@ -88,6 +89,7 @@ services:
       DATABASE_URL: postgresql://verification_svc:verification_dev_pw@postgres:5432/skillpass_verification
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-skillpass}:${RABBITMQ_PASSWORD:-skillpass}@rabbitmq:5672
       REDIS_URL: redis://redis:6379
+      TRUST_PROXY: uniquelocal   # nginx on the private compose network; rate limits key on the real client IP
       JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-0123456789abcdef0123}
     ports: ["4003:4003"]
 
@@ -100,7 +102,14 @@ services:
       DATABASE_URL: postgresql://notification_svc:notification_dev_pw@postgres:5432/skillpass_notification
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-skillpass}:${RABBITMQ_PASSWORD:-skillpass}@rabbitmq:5672
       JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-0123456789abcdef0123}
+      CERTIFICATE_DOWNLOAD_BASE_URL: http://localhost:8080/svc/certificate/api/v1/public/certificates
     ports: ["4004:4004"]
+
+  web:
+    build: { context: ., dockerfile: apps/web/Dockerfile }
+    restart: unless-stopped
+    depends_on: [workflow-service, certificate-service, verification-service, notification-service]
+    ports: ["8080:80"]
 
 volumes:
   pgdata:

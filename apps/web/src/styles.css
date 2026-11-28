@@ -6,3 +6,15 @@ th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #d1d9e0; }
 .ready, .up { color: #1a7f37; }
 .not_ready, .down, .unreachable { color: #cf222e; }
 .dep { margin-right: 0.75rem; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px 16px; margin: 12px 0; }
+.card label { margin-right: 10px; }
+table { border-collapse: collapse; margin: 6px 0; }
+th, td { border-bottom: 1px solid #eee; padding: 4px 8px; text-align: left; vertical-align: top; }
+.good, .ready, .st.STATE_APPROVED { color: #1b7f3b; }
+.bad, .not_ready, .unreachable, .st.REJECTED { color: #b42318; }
+.warn, .degraded, .st.RETURNED { color: #b54708; }
+.verdict { border: 2px solid; border-radius: 8px; padding: 16px; max-width: 640px; }
+.verdict.good { border-color: #1b7f3b; } .verdict.bad { border-color: #b42318; }
+.audit { font-family: ui-monospace, monospace; font-size: 12px; }
+.dep { margin-right: 8px; } .dep.down { color: #b42318; }
+h1 a { color: inherit; text-decoration: none; }
