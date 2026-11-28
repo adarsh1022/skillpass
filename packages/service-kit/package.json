@@ -1,0 +1,30 @@
+{
+  "name": "@skillpass/service-kit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-cutting runtime plumbing for SkillPass services: logging, config, HTTP basics, health checks, RabbitMQ client",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@skillpass/contracts": "0.1.0",
+    "amqplib": "0.10.9",
+    "express": "5.3.0",
+    "pino": "9.14.0",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/amqplib": "0.10.8",
+    "@types/express": "5.0.6",
+    "@types/node": "20.19.43",
+    "@types/supertest": "6.0.3",
+    "supertest": "7.3.2",
+    "typescript": "5.9.3",
+    "vitest": "3.2.7"
+  }
+}

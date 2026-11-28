@@ -1,0 +1,12 @@
+node_modules/
+dist/
+generated/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+
+# Third-party assignment brief: kept locally, not published with the repo
+docs/*.pdf

@@ -1,0 +1,105 @@
+// notification-service owns: notifications, delivery attempts, inbox, outbox.
+// Database: skillpass_notification (role notification_svc).
+//
+// Flow: consumer turns an event into ONE Notification row (dedupKey unique + inbox), then a
+// dispatcher loop leases due rows (FOR UPDATE SKIP LOCKED + lockedUntil), tries WhatsApp up to
+// N times with backoff, falls back to SMS up to M times, then marks FAILED.
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum NotificationStatus {
+  PENDING
+  DELIVERED
+  FAILED
+}
+
+enum Channel {
+  WHATSAPP
+  SMS
+}
+
+enum AttemptOutcome {
+  SUCCESS
+  FAILURE
+}
+
+model Notification {
+  id               String             @id @default(uuid()) @db.Uuid
+  /// `${sourceEventId}:${template}`; a redelivered event can never create a second message
+  dedupKey         String             @unique
+  sourceEventId    String             @db.Uuid
+  sourceEventType  String
+  template         String
+  recipientPhone   String
+  variables        Json
+  status           NotificationStatus @default(PENDING)
+  currentChannel   Channel            @default(WHATSAPP)
+  whatsappAttempts Int                @default(0)
+  smsAttempts      Int                @default(0)
+  nextAttemptAt    DateTime           @default(now()) @db.Timestamptz(3)
+  /// lease: a dispatcher owns the row until this time; expired leases are picked up again
+  lockedUntil      DateTime?          @db.Timestamptz(3)
+  deliveredAt      DateTime?          @db.Timestamptz(3)
+  deliveredVia     Channel?
+  lastError        String?
+  correlationId    String?
+  createdAt        DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime           @updatedAt @db.Timestamptz(3)
+
+  attempts DeliveryAttempt[]
+
+  @@index([status, nextAttemptAt])
+  @@map("notifications")
+}
+
+/// One row per provider call; (notification, channel, attemptNo) unique so a retry after a crash
+/// cannot record the same attempt twice. attemptNo is also the provider idempotency key suffix.
+model DeliveryAttempt {
+  id                String         @id @default(uuid()) @db.Uuid
+  notificationId    String         @db.Uuid
+  channel           Channel
+  attemptNo         Int
+  outcome           AttemptOutcome
+  providerMessageId String?
+  error             String?
+  durationMs        Int
+  createdAt         DateTime       @default(now()) @db.Timestamptz(3)
+
+  notification Notification @relation(fields: [notificationId], references: [id])
+
+  @@unique([notificationId, channel, attemptNo])
+  @@map("delivery_attempts")
+}
+
+model OutboxEvent {
+  id            String    @id @db.Uuid
+  eventType     String
+  aggregateType String
+  aggregateId   String
+  envelope      Json
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  publishedAt   DateTime? @db.Timestamptz(3)
+  attempts      Int       @default(0)
+  lastError     String?
+
+  @@index([publishedAt, createdAt])
+  @@map("outbox_events")
+}
+
+model ProcessedEvent {
+  consumer    String
+  eventId     String   @db.Uuid
+  eventType   String
+  processedAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([consumer, eventId])
+  @@map("processed_events")
+}

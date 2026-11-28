@@ -1,0 +1,8 @@
+:root { font-family: system-ui, sans-serif; color: #1f2328; background: #fff; }
+main { max-width: 880px; margin: 2rem auto; padding: 0 1rem; }
+.muted { color: #59636e; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #d1d9e0; }
+.ready, .up { color: #1a7f37; }
+.not_ready, .down, .unreachable { color: #cf222e; }
+.dep { margin-right: 0.75rem; }

@@ -1,0 +1,246 @@
+// workflow-service owns: identity/roles, training centers, courses + versioned eligibility rules,
+// batches, candidates, eligibility evaluations, approvals, audit trail, outbox.
+// Database: skillpass_workflow (role workflow_svc). No other service may connect to it.
+//
+// Raw-SQL objects Prisma cannot express live in migration 0002_constraints_and_triggers:
+//   - uq_partial_course_rule_sets_one_active   (one ACTIVE rule set per course)
+//   - ck_users_role_scope                      (TC admins need a center, district officers a district)
+//   - ck_batches_required_district_approvals   (>= 1)
+//   - trg_course_rule_sets_immutable           (rules frozen once not DRAFT)
+//   - trg_audit_events_append_only             (no UPDATE/DELETE/TRUNCATE)
+// When generating new migrations, DELETE any generated "DROP INDEX uq_partial_*" lines (ADR-011).
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  SYSTEM_ADMIN
+  TRAINING_CENTER_ADMIN
+  DISTRICT_OFFICER
+  STATE_OFFICER
+}
+
+enum RuleSetStatus {
+  DRAFT
+  ACTIVE
+  RETIRED
+}
+
+enum BatchStatus {
+  DRAFT
+  SUBMITTED
+  DISTRICT_APPROVED
+  STATE_APPROVED
+  REJECTED
+}
+
+enum ApprovalStage {
+  DISTRICT
+  STATE
+}
+
+enum ApprovalDecision {
+  APPROVED
+  REJECTED
+}
+
+model TrainingCenter {
+  id           String   @id @default(uuid()) @db.Uuid
+  code         String   @unique
+  name         String
+  districtCode String
+  stateCode    String
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  users   User[]
+  batches Batch[]
+
+  @@index([districtCode])
+  @@map("training_centers")
+}
+
+model User {
+  id               String   @id @default(uuid()) @db.Uuid
+  email            String   @unique
+  fullName         String
+  /// scrypt hash (node:crypto), never returned by the API
+  passwordHash     String
+  role             Role
+  /// required for TRAINING_CENTER_ADMIN (DB check constraint)
+  trainingCenterId String?  @db.Uuid
+  /// required for DISTRICT_OFFICER (DB check constraint)
+  districtCode     String?
+  active           Boolean  @default(true)
+  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+
+  trainingCenter TrainingCenter? @relation(fields: [trainingCenterId], references: [id])
+  approvals      BatchApproval[]
+
+  @@map("users")
+}
+
+model Course {
+  code      String   @id
+  name      String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  ruleSets CourseRuleSet[]
+  batches  Batch[]
+
+  @@map("courses")
+}
+
+/// Versioned, immutable-once-active eligibility rules. Version n+1 is a new row; nothing is edited.
+model CourseRuleSet {
+  id          String        @id @default(uuid()) @db.Uuid
+  courseCode  String
+  version     Int
+  status      RuleSetStatus @default(DRAFT)
+  /// validated by the service: { minAttendancePct, minAssessmentScore, requirePracticalPass, minAgeYears? }
+  rules       Json
+  createdById String        @db.Uuid
+  createdAt   DateTime      @default(now()) @db.Timestamptz(3)
+  activatedAt DateTime?     @db.Timestamptz(3)
+  retiredAt   DateTime?     @db.Timestamptz(3)
+
+  course      Course                  @relation(fields: [courseCode], references: [code])
+  batches     Batch[]
+  evaluations EligibilityEvaluation[]
+
+  @@unique([courseCode, version])
+  @@map("course_rule_sets")
+}
+
+model Batch {
+  id                        String      @id @default(uuid()) @db.Uuid
+  code                      String      @unique
+  trainingCenterId          String      @db.Uuid
+  courseCode                String
+  /// pinned at submission: the batch is judged by the rules active when it was submitted
+  ruleSetId                 String?     @db.Uuid
+  status                    BatchStatus @default(DRAFT)
+  requiredDistrictApprovals Int         @default(2)
+  startDate                 DateTime    @db.Date
+  endDate                   DateTime    @db.Date
+  createdById               String      @db.Uuid
+  submittedAt               DateTime?   @db.Timestamptz(3)
+  districtApprovedAt        DateTime?   @db.Timestamptz(3)
+  stateApprovedAt           DateTime?   @db.Timestamptz(3)
+  rejectedAt                DateTime?   @db.Timestamptz(3)
+  rejectionReason           String?
+  /// optimistic concurrency: every state transition is UPDATE ... WHERE version = $expected
+  version                   Int         @default(1)
+  createdAt                 DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt                 DateTime    @updatedAt @db.Timestamptz(3)
+
+  trainingCenter TrainingCenter          @relation(fields: [trainingCenterId], references: [id])
+  course         Course                  @relation(fields: [courseCode], references: [code])
+  ruleSet        CourseRuleSet?          @relation(fields: [ruleSetId], references: [id])
+  candidates     Candidate[]
+  approvals      BatchApproval[]
+  evaluations    EligibilityEvaluation[]
+
+  @@index([status])
+  @@index([trainingCenterId])
+  @@map("batches")
+}
+
+model Candidate {
+  id              String   @id @default(uuid()) @db.Uuid
+  batchId         String   @db.Uuid
+  enrollmentNo    String
+  fullName        String
+  /// E.164
+  phone           String
+  dateOfBirth     DateTime @db.Date
+  attendancePct   Decimal  @db.Decimal(5, 2)
+  assessmentScore Decimal  @db.Decimal(5, 2)
+  practicalPassed Boolean  @default(false)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  batch      Batch                  @relation(fields: [batchId], references: [id])
+  evaluation EligibilityEvaluation?
+
+  @@unique([batchId, enrollmentNo])
+  @@map("candidates")
+}
+
+/// Written once at submission. `inputSnapshot` + `ruleSetId` make every decision reproducible.
+model EligibilityEvaluation {
+  id            String   @id @default(uuid()) @db.Uuid
+  candidateId   String   @unique @db.Uuid
+  batchId       String   @db.Uuid
+  ruleSetId     String   @db.Uuid
+  eligible      Boolean
+  /// per-rule outcome: [{ rule, required, actual, passed }]
+  results       Json
+  inputSnapshot Json
+  evaluatedAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  candidate Candidate     @relation(fields: [candidateId], references: [id])
+  batch     Batch         @relation(fields: [batchId], references: [id])
+  ruleSet   CourseRuleSet @relation(fields: [ruleSetId], references: [id])
+
+  @@index([batchId])
+  @@map("eligibility_evaluations")
+}
+
+/// Unique (batch, stage, officer): one officer can never count twice toward the district quorum.
+model BatchApproval {
+  id        String           @id @default(uuid()) @db.Uuid
+  batchId   String           @db.Uuid
+  stage     ApprovalStage
+  officerId String           @db.Uuid
+  decision  ApprovalDecision
+  comment   String?
+  createdAt DateTime         @default(now()) @db.Timestamptz(3)
+
+  batch   Batch @relation(fields: [batchId], references: [id])
+  officer User  @relation(fields: [officerId], references: [id])
+
+  @@unique([batchId, stage, officerId])
+  @@map("batch_approvals")
+}
+
+/// Append-only (DB trigger blocks UPDATE/DELETE/TRUNCATE).
+model AuditEvent {
+  id            BigInt   @id @default(autoincrement())
+  occurredAt    DateTime @default(now()) @db.Timestamptz(3)
+  actorId       String?  @db.Uuid
+  actorRole     String?
+  action        String
+  entityType    String
+  entityId      String
+  correlationId String?
+  data          Json
+
+  @@index([entityType, entityId])
+  @@index([occurredAt])
+  @@map("audit_events")
+}
+
+/// Transactional outbox. Rows are inserted in the same transaction as the state change;
+/// the relay publishes them with publisher confirms and sets publishedAt.
+model OutboxEvent {
+  /// equals envelope.eventId
+  id            String    @id @db.Uuid
+  eventType     String
+  aggregateType String
+  aggregateId   String
+  envelope      Json
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  publishedAt   DateTime? @db.Timestamptz(3)
+  attempts      Int       @default(0)
+  lastError     String?
+
+  @@index([publishedAt, createdAt])
+  @@map("outbox_events")
+}

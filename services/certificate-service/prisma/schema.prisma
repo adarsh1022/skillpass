@@ -1,0 +1,158 @@
+// certificate-service owns: certificates (the system of record), change requests
+// (cancellation / correction / replacement), its audit trail, inbox and outbox.
+// Database: skillpass_certificate (role certificate_svc).
+//
+// Raw-SQL objects in migration 0002_constraints_and_triggers:
+//   - uq_partial_certificates_one_issued_per_candidate_course
+//   - uq_partial_change_requests_one_pending_per_certificate
+//   - ck_change_requests_maker_checker   (reviewer must differ from requester)
+//   - trg_audit_events_append_only
+// When generating new migrations, DELETE any generated "DROP INDEX uq_partial_*" lines (ADR-011).
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum CertificateStatus {
+  ISSUED
+  REVOKED
+  SUPERSEDED
+}
+
+enum IssuanceReason {
+  INITIAL
+  CORRECTION
+  REPLACEMENT
+}
+
+enum ChangeRequestType {
+  CANCELLATION
+  CORRECTION
+  REPLACEMENT
+}
+
+enum ChangeRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model Certificate {
+  id                    String            @id @default(uuid()) @db.Uuid
+  /// public identifier printed on the certificate, e.g. SP-2026-7KQ2-M9XA (random, not sequential)
+  certificateNumber     String            @unique
+  /// 128-bit random secret embedded in the QR URL; proves possession of the physical certificate
+  verificationCode      String            @unique
+  /// incremented on every state change; carried in events for ordering-safe projections
+  version               Int               @default(1)
+  status                CertificateStatus @default(ISSUED)
+  issuanceReason        IssuanceReason
+
+  candidateId           String            @db.Uuid
+  enrollmentNo          String
+  holderName            String
+  recipientPhone        String
+  courseCode            String
+  courseName            String
+  trainingCenterId      String            @db.Uuid
+  trainingCenterName    String
+  batchId               String            @db.Uuid
+  batchCode             String
+  ruleSetVersion        Int
+
+  /// approval event that caused an INITIAL issuance (NULL for replacements). Second dedup line
+  /// after the inbox: the same approval can never produce two certificates.
+  sourceEventId         String?           @unique @db.Uuid
+  /// the certificate this one replaces; unique => a certificate is replaced at most once
+  replacesCertificateId String?           @unique @db.Uuid
+
+  issuedAt              DateTime          @db.Timestamptz(3)
+  revokedAt             DateTime?         @db.Timestamptz(3)
+  revocationReason      String?
+  supersededAt          DateTime?         @db.Timestamptz(3)
+  createdAt             DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime          @updatedAt @db.Timestamptz(3)
+
+  replaces       Certificate?               @relation("Replacement", fields: [replacesCertificateId], references: [id])
+  replacedBy     Certificate?               @relation("Replacement")
+  changeRequests CertificateChangeRequest[]
+
+  @@index([candidateId])
+  @@index([batchId])
+  @@map("certificates")
+}
+
+/// Maker-checker: a request is raised by one user and approved/rejected by a different STATE_OFFICER.
+model CertificateChangeRequest {
+  id                     String              @id @default(uuid()) @db.Uuid
+  certificateId          String              @db.Uuid
+  type                   ChangeRequestType
+  status                 ChangeRequestStatus @default(PENDING)
+  reason                 String
+  /// CORRECTION only, e.g. { "holderName": "Asha R. Verma" }; whitelisted fields
+  proposedChanges        Json?
+  requestedById          String              @db.Uuid
+  requestedByRole        String
+  reviewedById           String?             @db.Uuid
+  reviewComment          String?
+  reviewedAt             DateTime?           @db.Timestamptz(3)
+  /// the new certificate for CORRECTION/REPLACEMENT
+  resultingCertificateId String?             @db.Uuid
+  createdAt              DateTime            @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime            @updatedAt @db.Timestamptz(3)
+
+  certificate Certificate @relation(fields: [certificateId], references: [id])
+
+  @@index([status])
+  @@map("certificate_change_requests")
+}
+
+/// Append-only (DB trigger blocks UPDATE/DELETE/TRUNCATE).
+model AuditEvent {
+  id            BigInt   @id @default(autoincrement())
+  occurredAt    DateTime @default(now()) @db.Timestamptz(3)
+  actorId       String?  @db.Uuid
+  actorRole     String?
+  action        String
+  entityType    String
+  entityId      String
+  correlationId String?
+  data          Json
+
+  @@index([entityType, entityId])
+  @@index([occurredAt])
+  @@map("audit_events")
+}
+
+model OutboxEvent {
+  id            String    @id @db.Uuid
+  eventType     String
+  aggregateType String
+  aggregateId   String
+  envelope      Json
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  publishedAt   DateTime? @db.Timestamptz(3)
+  attempts      Int       @default(0)
+  lastError     String?
+
+  @@index([publishedAt, createdAt])
+  @@map("outbox_events")
+}
+
+/// Inbox: inserted in the SAME transaction as the side effects. A redelivered event hits the
+/// primary key, the transaction rolls back, and the consumer acks without doing anything twice.
+model ProcessedEvent {
+  consumer    String
+  eventId     String   @db.Uuid
+  eventType   String
+  processedAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([consumer, eventId])
+  @@map("processed_events")
+}

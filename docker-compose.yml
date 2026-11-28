@@ -1,0 +1,108 @@
+# Infrastructure:   docker compose up -d postgres redis rabbitmq   (or: npm run infra:up)
+# Full stack:       docker compose --profile apps up -d --build
+# Reset all data:   docker compose down -v
+name: skillpass
+
+x-service-defaults: &service-defaults
+  profiles: ["apps"]
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    rabbitmq: { condition: service_healthy }
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:-postgres}
+    ports: ["${POSTGRES_PORT:-5432}:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_SUPERUSER:-postgres}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["${REDIS_PORT:-6379}:6379"]
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-skillpass}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-skillpass}
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"   # UI: inspect queues / DLQs
+    volumes: [rabbitmqdata:/var/lib/rabbitmq]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  workflow-service:
+    <<: *service-defaults
+    build: { context: ., dockerfile: services/workflow-service/Dockerfile }
+    environment:
+      NODE_ENV: production
+      PORT: "4001"
+      DATABASE_URL: postgresql://workflow_svc:workflow_dev_pw@postgres:5432/skillpass_workflow
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-skillpass}:${RABBITMQ_PASSWORD:-skillpass}@rabbitmq:5672
+      JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-0123456789abcdef0123}
+    ports: ["4001:4001"]
+
+  certificate-service:
+    <<: *service-defaults
+    build: { context: ., dockerfile: services/certificate-service/Dockerfile }
+    environment:
+      NODE_ENV: production
+      PORT: "4002"
+      DATABASE_URL: postgresql://certificate_svc:certificate_dev_pw@postgres:5432/skillpass_certificate
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-skillpass}:${RABBITMQ_PASSWORD:-skillpass}@rabbitmq:5672
+      JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-0123456789abcdef0123}
+      PUBLIC_VERIFY_BASE_URL: http://localhost:5173/verify
+    ports: ["4002:4002"]
+
+  verification-service:
+    <<: *service-defaults
+    build: { context: ., dockerfile: services/verification-service/Dockerfile }
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      NODE_ENV: production
+      PORT: "4003"
+      DATABASE_URL: postgresql://verification_svc:verification_dev_pw@postgres:5432/skillpass_verification
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-skillpass}:${RABBITMQ_PASSWORD:-skillpass}@rabbitmq:5672
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-0123456789abcdef0123}
+    ports: ["4003:4003"]
+
+  notification-service:
+    <<: *service-defaults
+    build: { context: ., dockerfile: services/notification-service/Dockerfile }
+    environment:
+      NODE_ENV: production
+      PORT: "4004"
+      DATABASE_URL: postgresql://notification_svc:notification_dev_pw@postgres:5432/skillpass_notification
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-skillpass}:${RABBITMQ_PASSWORD:-skillpass}@rabbitmq:5672
+      JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-0123456789abcdef0123}
+    ports: ["4004:4004"]
+
+volumes:
+  pgdata:
+  redisdata:
+  rabbitmqdata:

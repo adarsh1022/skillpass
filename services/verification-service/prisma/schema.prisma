@@ -1,0 +1,111 @@
+// verification-service owns: its own read model of certificates (built only from events),
+// partner API keys, verification logs, inbox.
+// Database: skillpass_verification (role verification_svc).
+// It never calls certificate-service, so verification keeps working when certificate-service,
+// workflow-service or even RabbitMQ are down (data is as fresh as the last consumed event).
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum CertificateRecordStatus {
+  ISSUED
+  REVOKED
+  SUPERSEDED
+}
+
+enum PartnerKeyStatus {
+  ACTIVE
+  REVOKED
+}
+
+enum VerificationChannel {
+  PUBLIC
+  QR
+  PARTNER
+  PARTNER_BULK
+}
+
+enum VerificationOutcome {
+  VALID
+  REVOKED
+  SUPERSEDED
+  NOT_FOUND
+  CODE_MISMATCH
+}
+
+/// Projection. Upsert rule: apply an event only if snapshot.version > stored version, so
+/// redelivered or out-of-order events can never roll a revoked certificate back to valid.
+/// Deliberately holds NO phone number.
+model CertificateRecord {
+  certificateNumber         String                  @id
+  certificateId             String                  @unique @db.Uuid
+  verificationCode          String
+  status                    CertificateRecordStatus
+  holderName                String
+  courseCode                String
+  courseName                String
+  trainingCenterName        String
+  issuedAt                  DateTime                @db.Timestamptz(3)
+  revokedAt                 DateTime?               @db.Timestamptz(3)
+  revocationReason          String?
+  replacesCertificateNumber String?
+  supersededByNumber        String?
+  version                   Int
+  lastEventId               String                  @db.Uuid
+  projectedAt               DateTime                @updatedAt @db.Timestamptz(3)
+
+  @@map("certificate_records")
+}
+
+/// Key format shown once at creation: spk_<prefix>_<secret>. Only sha256(full key) is stored.
+model PartnerApiKey {
+  id                 String           @id @default(uuid()) @db.Uuid
+  partnerName        String
+  keyPrefix          String           @unique
+  keyHash            String
+  status             PartnerKeyStatus @default(ACTIVE)
+  rateLimitPerMinute Int              @default(60)
+  createdById        String           @db.Uuid
+  createdAt          DateTime         @default(now()) @db.Timestamptz(3)
+  revokedAt          DateTime?        @db.Timestamptz(3)
+  lastUsedAt         DateTime?        @db.Timestamptz(3)
+
+  logs VerificationLog[]
+
+  @@map("partner_api_keys")
+}
+
+model VerificationLog {
+  id                BigInt              @id @default(autoincrement())
+  channel           VerificationChannel
+  certificateNumber String
+  outcome           VerificationOutcome
+  partnerKeyId      String?             @db.Uuid
+  /// sha256(ip + daily salt): abuse analysis without storing raw IPs
+  clientIpHash      String?
+  requestId         String?
+  createdAt         DateTime            @default(now()) @db.Timestamptz(3)
+
+  partnerKey PartnerApiKey? @relation(fields: [partnerKeyId], references: [id])
+
+  @@index([certificateNumber])
+  @@index([partnerKeyId, createdAt])
+  @@map("verification_logs")
+}
+
+model ProcessedEvent {
+  consumer    String
+  eventId     String   @db.Uuid
+  eventType   String
+  processedAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([consumer, eventId])
+  @@map("processed_events")
+}
