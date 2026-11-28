@@ -1,141 +1,240 @@
 # SkillPass: skill certificate issuance and verification
 
-An event-driven platform with four independently deployable services. Training centers submit
-candidate batches. Eligibility is evaluated against versioned course rules. Batches go through
-multi-officer district approval and then state approval. Certificates are issued, corrected,
-replaced or cancelled. Anyone can verify a certificate (public, QR, bulk, partner API), and
-holders are notified over WhatsApp with SMS fallback.
+Four independently deployable services that decide who qualifies for a certificate, get it
+to the candidate reliably, and let anyone (a person or a job portal) check it's genuine, even
+when parts of the system are failing.
 
-> **Current state: M0 (scaffold) complete. M1 (platform plumbing) implemented and unit-tested,
-> but not yet verified against real infrastructure.** The transactional outbox relay (publisher
-> confirms), reusable idempotent consumer (inbox, retry, DLQ), JWT auth/RBAC, correlation
-> context and degradable readiness are in `packages/service-kit`. workflow-service serves
-> login and `/auth/me`. **The M1 integration suite has not been run** (no Docker on the dev
-> machine). It is written and fails loudly without infra. No business endpoints beyond auth
-> yet. See [docs/ROADMAP.md](docs/ROADMAP.md).
+**Contents:** [Requirements note](#requirements-note) · [Architecture](#architecture) ·
+[What is built and how it is proven](#what-is-built-and-how-it-is-proven) ·
+[Setup guide](#setup-guide) · [Key decisions](#key-decisions) · [AI usage](#ai-usage) ·
+[Known bugs, limitations and next steps](#known-bugs-limitations-and-next-steps) · Docs:
+[API and webhooks](docs/API.md) · [Events](docs/EVENTS.md) · [Architecture detail](docs/ARCHITECTURE.md) ·
+[Decision log (ADR-001…022)](docs/DECISIONS.md) · [Deployment plan](DEPLOYMENT.md) · [Roadmap and requirement IDs](docs/ROADMAP.md)
 
-## Documentation
+---
 
-| Doc | Contents |
-|---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Service boundaries, data ownership, flows, state machines, failure handling, security |
-| [docs/EVENTS.md](docs/EVENTS.md) | Event catalog, payload contracts, delivery guarantees, queue topology, versioning |
-| [docs/API.md](docs/API.md) | REST API boundaries per service, roles, conventions |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | ADR-001…019: every major decision with its trade-offs |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Prioritized, time-boxed milestones with acceptance checks |
+## Requirements note
 
-## Services
+The brief is a programme officer's paragraph, not a spec. [docs/ROADMAP.md](docs/ROADMAP.md)
+turns it into numbered requirements (F1–F8 functions, M1–M11 moments, N1–N7 never-rules, T1–T10
+technical). Tests and commits refer to those IDs. Where the brief was unclear, I decided as
+follows:
 
-| Service | Port | Owns | DB | Publishes | Consumes |
-|---|---|---|---|---|---|
-| workflow-service | 4001 | users/roles, centers, courses, versioned rules, batches, candidates, evaluations, approvals, audit | `skillpass_workflow` | `workflow.*` | — |
-| certificate-service | 4002 | certificates, change requests, audit | `skillpass_certificate` | `certificate.*` | `workflow.candidate.certification_approved` |
-| verification-service | 4003 | certificate read model, partner keys, verification logs (+ Redis) | `skillpass_verification` | — | `certificate.*` |
-| notification-service | 4004 | notifications, delivery attempts | `skillpass_notification` | `notification.*` | `certificate.issued`, `certificate.revoked` |
-| web (React + Vite) | 5173 | UI. Proxies `/svc/<name>/*` to the services in dev | — | — | — |
-
-## Requirements traceability
-
-Status key: **Designed** = schema, contract and docs are in place but no logic yet.
-**Scaffolded** = infrastructure code runs. **Not started**. **Done** = implemented and tested.
-
-| Requirement | Where | Status |
+| Unclear point | Decision | Why |
 |---|---|---|
-| Training center batches, candidate records | workflow: `Batch`, `Candidate` | Designed (M2) |
-| Configurable, versioned course eligibility rules | workflow: `CourseRuleSet` + immutability trigger + one-active index (ADR-010) | Designed (M2) |
-| Eligibility evaluation | workflow: `EligibilityEvaluation` (results + input snapshot) | Designed (M2) |
-| District multi-officer approvals | workflow: `BatchApproval` unique(batch, stage, officer), `requiredDistrictApprovals` | Designed (M2) |
-| State-level final approval | workflow: batch state machine → outbox events | Designed (M2) |
-| Audit history (immutable) | workflow + certificate `audit_events` with append-only triggers (ADR-017) | Designed (M2/M3) |
-| Certificate generation, unique identifiers | certificate: `certificateNumber`/`verificationCode` unique (ADR-014) | Designed (M3) |
-| Duplicate prevention | inbox PK + `sourceEventId` unique + partial unique (candidate, course) WHERE ISSUED | Designed (M3) |
-| Cancellation, correction, replacement workflows | certificate: `CertificateChangeRequest`, maker-checker CHECK, guard trigger (ADR-015) | Designed (M3) |
-| Public / QR verification | verification: `CertificateRecord`, masked vs full by code | Designed (M4) |
-| Bulk verification API, partner API keys | verification: `PartnerApiKey` (hashed), bulk ≤100 | Designed (M4) |
-| Rate limiting | verification: Redis fixed window + in-memory fallback (ADR-008). Redis client and health wired | Scaffolded / logic M4 |
-| Independent verification read model | own DB, built from events only, version-guarded (ADR-007) | Designed (M4) |
-| Mock WhatsApp / SMS, fallback, retries, idempotent delivery | notification: `Notification` (dedupKey), `DeliveryAttempt` (ADR-016) | Designed (M5) |
-| Event-driven communication via RabbitMQ | `skillpass.events` topic exchange. Queues declared on connect, auto-reconnect | Scaffolded |
-| Transactional outbox | `enqueueEvent` + `OutboxRelay` (SKIP LOCKED, publisher confirms) running in workflow, certificate and notification (ADR-004) | Implemented, unit-tested with mocks. Integration test written, **not run** |
-| Idempotent event consumers | `startConsumer` + `idempotentHandler`: inbox claim (`ON CONFLICT DO NOTHING`) in the handler transaction (ADR-005/022) | Implemented, unit-tested. Attached per service with its business logic (M3–M5) |
-| Retry and dead-letter handling | `<q>.retry` (TTL) / `<q>.dlq` with reason headers, `PermanentEventError`, confirm-before-ack (ADR-006/022) | Implemented, unit-tested. Integration test written, **not run** |
-| DB transactions and unique constraints | Prisma schemas + `0002_constraints_and_triggers` migrations | Designed |
-| Service-owned databases, isolated schemas | 4 DBs, 4 roles, `CONNECT` revoked from PUBLIC (ADR-003) | **Done** (infra script; runs on first `infra:up`) |
-| Role-based access control | HS256 JWT (`signAccessToken`/`requireAuth`/`requireRole`), login + `/auth/me`, seed users (ADR-009/020) | Implemented, unit-tested. Per-endpoint scope checks arrive with the endpoints (M2+) |
-| Versioned event contracts | `packages/contracts`: zod schemas, `createEvent`/`parseEvent`, tests | **Done** |
-| Structured logging | pino JSON, request IDs, `userId`/`role` after auth, event `correlationId`/`causationId` via AsyncLocalStorage, redaction | **Done** |
-| Health checks | `/health/live`, `/health/ready` with timeouts. Critical vs degradable deps (Redis, outbox) (ADR-021) | **Done** |
-| Automated unit + integration tests | 130 unit tests passing. `npm run test:integration` written, **never run** (needs Docker) | Partial |
-| Docker / Docker Compose | `docker-compose.yml` (infra + `apps` profile), Dockerfile per service | Written. **Not yet run** (no Docker on the dev machine) |
-| Simple frontend | React + Vite shell with a live service-health panel | Scaffolded (screens M6) |
+| "Upload the spreadsheet they already keep" | CSV **and** XLSX. Headers matched leniently (`Enrollment No`, `Marks`, `Attendance %`…). Indian 10-digit mobiles normalised to +91 | Centres use Excel. Rejecting a file over header spelling helps nobody |
+| "Nothing half-saved" | Validate **every** row first and return **all** errors with line and column. Save in one transaction or not at all | Moment M1 |
+| Rules "change every few months" | A rule change publishes a **new immutable version** (DB trigger). A batch pins the version active at submission. Each evaluation stores the version and an input snapshot | Moment M2 and N7: every decision stays reproducible |
+| "Send back with a reason" vs reject | Three decisions: approve, **return** (editable, resubmitted as a new round), reject (final). Approvals are counted per round | A fix shouldn't reuse stale approvals |
+| "More than one officer" | `requiredDistrictApprovals` (default 2) **distinct people**. Enforced by a row lock plus unique indexes | Moment M3 |
+| "Hand their queue to a colleague" | Time-boxed, revocable hand-over to **any** district officer. The delegate fills the absent officer's quorum slot. Checked against DB time at the moment of acting | A same-district colleague can already act, so a hand-over only matters across districts. N1 rules out ended hand-overs |
+| "Nothing sits past its deadline" | Stage deadlines (SLA hours). A sweeper escalates overdue batches once (audited) and the state office sees a live "stuck" list | Moment M9 |
+| How candidates authenticate | **No candidate accounts.** The brief never gives them one. The WhatsApp/SMS message carries a private link with a 128-bit code. That code downloads the PDF and authorises a correction request | N6: a number alone reveals only a masked name |
+| Who cancels | Maker-checker: anyone on staff requests, and a **different** state officer approves (DB check constraint) | A single click shouldn't be able to destroy a valid certificate |
+| What partners see, and what they're told | Full record for a valid API key. Webhook to **every partner that checked** that certificate, with no personal data in the payload | F7, M7, N6 |
+| "Exactly one certificate on their phone" | One notification per certificate event. Provider idempotency key per notification and channel. Timeouts are treated as ambiguous and retried on the same channel before falling back to SMS | Moment M4 with providers that time out after delivering |
+| Quality-team review of large batches | **Not built** (see limitations) | Time. Depth beats breadth |
 
-## Quick start
+## Architecture
 
-Prerequisites: Node ≥ 20.17, npm 10, Docker Desktop (or any Docker engine with Compose v2).
-
-```bash
-npm install                 # all workspaces
-npm run setup               # build shared packages + generate the 4 Prisma clients
-npm run infra:up            # postgres, redis, rabbitmq (first start creates the 4 DBs + roles)
-npm run db:migrate          # prisma migrate deploy in every service
-npm run db:seed             # demo users, one per role (password: SEED_PASSWORD, default SkillPass#dev1)
-npm run test:integration    # M1 outbox/consumer/inbox/DLQ suite against the real infra
-# per service, in separate terminals (each reads its own services/<name>/.env):
-npm run dev:workflow        # :4001
-npm run dev:certificate     # :4002
-npm run dev:verification    # :4003
-npm run dev:notification    # :4004
-npm run dev:web             # :5173 (status panel shows every service's readiness)
+```
+ React console (/verify/:no?code= is the QR target)   partner portals (X-API-Key)   public
+        │ /svc/* proxy                                       │                          │
+        ▼                                                    ▼                          ▼
+ ┌──────────────────────┐   outbox    ┌───────────────────────┐  outbox   ┌─────────────────────────┐
+ │ workflow-service     │──────────▶ │ certificate-service     │─────────▶ │ verification-service    │
+ │ rules (versioned)    │  certifica-│ issue (idempotent)      │ certificate│ read model (version-    │
+ │ upload + eligibility │  tion_     │ PDF + QR, cancel,       │ .issued    │ guarded), public/QR/bulk│
+ │ approvals, hand-over │  approved  │ correction (maker-      │ .revoked   │ API keys, rate limits,  │
+ │ deadlines, audit     │            │ checker), event log     │ .superseded│ signed webhooks, rebuild│
+ └──────────────────────┘            └───────────────────────┘     │      └─────────────────────────┘
+   skillpass_workflow                  skillpass_certificate         │        skillpass_verification + Redis
+                                                                      ▼
+                                                        ┌─────────────────────────┐
+                                                        │ notification-service    │ WhatsApp → SMS fallback
+                                                        │ dispatcher, leases,     │ (stand-in providers that
+                                                        │ idempotent sends        │  fail, time out, go offline)
+                                                        └─────────────────────────┘ skillpass_notification
+            RabbitMQ topic exchange `skillpass.events` · per-queue retry (TTL) + DLQ · Postgres per service
 ```
 
-Each `services/<name>/.env` is a copy of its `.env.example`. Create them with
-`cp services/<name>/.env.example services/<name>/.env` on a fresh clone.
+**Boundaries.** Each service owns its data and database role (one role can't connect to
+another service's database) and talks to the others only through events.
+- **workflow** owns the people and the decisions.
+- **certificate** owns the system of record for certificates and their event log.
+- **verification** owns a read model built only from events, so it keeps answering when
+  everything else is down (T3).
+- **notification** owns messages and delivery attempts.
 
-Whole stack in containers: `docker compose --profile apps up -d --build` (migrations run on
-container start).
+**Events** ([catalog](docs/EVENTS.md)): `workflow.candidate.certification_approved` (one per eligible
+candidate), `workflow.batch.rejected`, `certificate.issued|revoked|superseded` (full snapshot +
+version), `notification.delivered|failed`.
 
-Useful URLs: RabbitMQ UI http://localhost:15672 (skillpass / skillpass), where you can inspect
-`*.dlq` queues. Health: `curl localhost:4001/health/ready`.
+**Plumbing used by every service** (`packages/service-kit`):
+- Transactional outbox and relay with publisher confirms (an event commits with the state
+  change or not at all).
+- Consumer with an inbox claim in the business transaction (duplicates are no-ops).
+- Retry queue with TTL, and a DLQ that records why a message was parked.
+- JWT/RBAC.
+- Correlation ids carried from the HTTP request into every event and log line.
+- Readiness that separates critical from degradable dependencies.
 
-Other commands: `npm test` · `npm run typecheck` · `npm run build` · `npm run infra:down` ·
-`npm run infra:reset` (deletes all data).
+**Broker: RabbitMQ.** It offers a topic exchange for fan-out, per-queue dead-lettering and TTL
+retry queues without plugins, and publisher confirms for the outbox. Kafka would add
+replay but costs more to operate. For replay we keep our own event log instead (M11).
 
-Seeded staff (all `@skillpass.local`): `admin` (SYSTEM_ADMIN), `tc.pune` and `tc.nagpur`
-(TRAINING_CENTER_ADMIN), `do1.pune` and `do2.pune` (DISTRICT_OFFICER, MH-PUN), `do.nagpur`
-(DISTRICT_OFFICER, MH-NAG), `state` (STATE_OFFICER). Log in with
-`curl -s localhost:4001/api/v1/auth/login -H "Content-Type: application/json" -d "{\"email\":\"state@skillpass.local\",\"password\":\"SkillPass#dev1\"}"`.
+## What is built and how it is proven
+
+Tests run against **real PostgreSQL 16** through `embedded-postgres` (npm). It starts the official
+binaries and applies every migration, so the constraints, triggers, row locks and `SKIP LOCKED`
+queries are tested for real, without Docker. RabbitMQ has no such option. Broker-facing code is
+unit-tested with a fake channel, and the broker integration suite is written but **not yet run**.
+
+| Requirement | Status | Proven by |
+|---|---|---|
+| M1 bad spreadsheet → exact errors, nothing saved | Done | `workflow.db.test.ts`, `domain.test.ts` |
+| M2 rule change keeps decided batches on their version | Done | `workflow.db.test.ts` (+ immutability trigger) |
+| M3 concurrent approvals advance once | Done | `workflow.db.test.ts` (3 officers at once) |
+| M4 75 candidates, flaky WhatsApp/SMS → exactly one message each | Done | `notification.db.test.ts` (providers' own records) |
+| M5 worker crash mid-batch → no gaps, no duplicates | Done | `certificate.db.test.ts` (kill at #38, redeliver all 75) |
+| M6 approvals down → verification still correct | Done (component) | `verification.db.test.ts` runs with broker and Redis down; readiness stays 200 `degraded` |
+| M7 cancel → employer sees invalid, partners notified even if offline | Done | `webhooks-rebuild.db.test.ts` (signature verified, tampering detected) |
+| M8 correction → new valid, old points to new | Done | `certificate.db.test.ts`, `verification.db.test.ts` |
+| M9 officer on leave → hand-over or escalation | Done | `delegation.db.test.ts` |
+| M10 1,000 numbers per request; over-limit portal slowed, others unaffected | Done | `verification.db.test.ts` |
+| M11 verification data rebuilt with identical answers | Done | `webhooks-rebuild.db.test.ts` (+ certificate replay test) |
+| N1–N7 never-rules | Done (see tests named after them) | DB constraints and triggers are a second line under the service checks |
+| F3 quality team for large batches | **Not built** | — |
+| F8 live updates | Partial: the console refreshes every 3 s (polling, not push) | — |
+| T7 one command | `docker compose up --build` written, **not run here (no Docker)** | — |
+
+Results of the last full run: [Test results](#test-results).
+
+## Setup guide
+
+### A. With Docker (the intended path, one command)
+```bash
+git clone <repo> && cd skillpass
+docker compose up --build        # Postgres, Redis, RabbitMQ, migrations, demo seed, 4 services, web
+open http://localhost:8080       # console; sign in as tc.pune@skillpass.local / SkillPass#dev1
+node scripts/demo.mjs            # drives the whole journey over HTTP, step by step
+```
+Watch the rest cope with one service down:
+```bash
+docker compose stop workflow-service        # approvals down…
+curl localhost:4003/api/v1/public/verify/<number>    # …verification still answers (M6)
+docker compose stop rabbitmq                # broker down: approvals still succeed, events wait in the outbox
+docker compose start rabbitmq               # …and are published on reconnect
+```
+RabbitMQ UI: http://localhost:15672 (skillpass / skillpass). Look at the `*.dlq` queues there.
+
+### B. Without Docker (what was actually run on the dev machine)
+Requires Node ≥ 20.17. Real Postgres comes from npm. **RabbitMQ is still needed for anything
+that crosses services.**
+```bash
+npm install
+cp services/<each>-service/.env.example services/<each>-service/.env   # per service
+npm run setup                    # build shared packages + generate Prisma clients
+npm run db:local                 # PostgreSQL 16 on :5432 with all 4 databases migrated (keep running)
+npm run db:seed                  # demo users, centres, courses, rules v1
+npm run build && (cd services/workflow-service && node --env-file=.env dist/main.js)   # same for the others
+node scripts/demo.mjs            # runs through state approval; issuance onwards needs RabbitMQ
+```
+
+### Tests
+```bash
+npm test                 # unit tests (no infrastructure)
+npm run test:db          # real-PostgreSQL tests for all four services (embedded, no Docker)
+npm run test:integration # broker suite: needs `docker compose up -d postgres rabbitmq` (fails loudly otherwise)
+npm run typecheck && npm run build
+```
+
+Demo users (password `SkillPass#dev1`, all `@skillpass.local`): `tc.pune`, `tc.nagpur`
+(centres), `do1.pune`, `do2.pune`, `do.nagpur` (district officers), `state`, `admin`. Sample
+spreadsheets are in `demo/`.
+
+### Test results
+Results of the last run, on Windows 11 with Node 20.17 and no Docker:
+
+| Suite | Result |
+|---|---|
+| `npm run build`, `npm run typecheck` | pass (all 7 workspaces) |
+| `npm test` (unit, no infrastructure) | **143 passed**: contracts 10, service-kit 95, workflow 27, certificate 3, verification 5, notification 3 |
+| `npm run test:db` (real PostgreSQL 16, embedded) | **42 passed**: workflow 18, certificate 8, verification 12, notification 4 |
+| `scripts/demo.mjs` against local services + real Postgres | every step through state approval passes; stops at issuance (needs RabbitMQ) |
+| `npm run test:integration` (RabbitMQ) | **not run**: no broker on the dev machine. It fails with "infrastructure unreachable" by design |
+| `docker compose up` | **not run**: no Docker on the dev machine |
+
+## Key decisions
+
+Full reasoning is in [docs/DECISIONS.md](docs/DECISIONS.md). The short version:
+
+1. **Choreography over orchestration** (ADR-001). No service calls another on a business path.
+   A slow or dead service delays its consumers and never fails someone else's request.
+2. **Transactional outbox + inbox** (ADR-004/005/022). Events commit with the state change.
+   Consumers claim `(consumer, eventId)` with `INSERT … ON CONFLICT DO NOTHING` in the same
+   transaction as their side effects. Unique constraints are a second line of defence.
+3. **Event-carried state + version guard** (ADR-007). Verification never calls certificate.
+   An out-of-order or duplicate event can never resurrect a revoked certificate. The read
+   model is a pure function of the event log, which makes rebuilds exact (M11).
+4. **Constraints in the database** (ADR-011): one ISSUED certificate per candidate and course,
+   immutable issued data, append-only audit and decisions, maker-checker, immutable active rules.
+5. **Degradable readiness** (ADR-021). Verification needs only its Postgres. Redis and RabbitMQ
+   outages degrade it but don't take it out of rotation.
+6. **Provider idempotency** for notifications and **signed, retried webhooks** for partners,
+   each with its own outbox table, so a slow third party never blocks event consumption.
+
+## AI usage
+
+This codebase was written with an AI coding assistant (Claude) working in the repository, with
+me directing scope, reviewing and deciding. How the output was checked:
+- **Every behaviour claim has a test**, and the important ones run against a real PostgreSQL
+  (embedded), not mocks. The assistant's own tests caught several of its own bugs:
+  - a missing correlation context;
+  - a ZodError dual-package `instanceof` failure that turned validation errors into 500s;
+  - a lost-wakeup bug in the relay's sleep loop;
+  - pdfkit failing to load from CommonJS.
+- Library behaviour was checked in the installed source rather than assumed. For example,
+  amqplib fails pending confirms on channel close; `embedded-postgres` and fontkit are ESM-only.
+- Nothing that wasn't executed is claimed as passing. The broker integration suite and
+  Docker Compose are explicitly marked unverified throughout.
+- Commits are per milestone, with what was tested stated in each message.
+
+## Known bugs, limitations and next steps
+
+- **Not run end to end through RabbitMQ or Docker** (neither was available). Each service's
+  logic is proven on real Postgres, and the AMQP code with a fake channel. First thing to do
+  with Docker: `npm run test:integration` and `node scripts/demo.mjs`.
+- **F3 quality review of large batches is not implemented.** Next step: a `QUALITY_REVIEW`
+  stage when the candidate count is at or above a threshold stored per course.
+- **No eligibility override.** N3 holds trivially (ineligible candidates are never certified),
+  but the state office can't override with a reason yet.
+- **Live updates are polling** (3 s), not server push. Next: SSE fed by events via Redis pub/sub.
+- Escalation notifies the state office through the live "stuck" list and the audit trail, not
+  a message. Deadlines are global env settings, not per-course data.
+- Mock providers keep their idempotency memory in-process. A notification-service crash
+  between a provider accepting a message and the attempt being recorded could send a message
+  twice. Real gateways' idempotency keys close this.
+- A notification that times out on every WhatsApp attempt may have been delivered, and then
+  falls back to SMS (two messages). This is rare and logged.
+- An event published before any consumer queue exists is dropped by the broker (no alternate
+  exchange). Compose starts all services, which declare their queues.
+- Webhook secrets are stored in the database (they're needed for signing). Production would
+  keep them in a KMS.
+- No login rate limiting or account lockout. JWT HS256 uses a shared secret (RS256/JWKS is the
+  upgrade path). No token revocation list (short TTL instead).
+- Inbox and verification-log retention jobs aren't built. The certificate outbox is
+  deliberately kept forever as the event log.
+- OpenAPI: the API is documented in Markdown ([docs/API.md](docs/API.md)), not as an OpenAPI file.
 
 ## Repository layout
-
 ```
-docker-compose.yml          infra (default) + services (profile "apps")
-infra/postgres/init/        per-service database + role creation
-packages/contracts/         event envelope, payload schemas, topology names  (+ tests)
-packages/service-kit/       logger, config, HTTP app, health, AMQP client, shutdown  (+ tests)
-services/<name>-service/
-  prisma/schema.prisma      the service's data model (only this service touches it)
-  prisma/migrations/        0001_init (generated) + 0002_constraints_and_triggers (hand-written)
-  src/{main,app,config,db}.ts
-  test/                     unit tests
-  .env.example  Dockerfile
-apps/web/                   React + Vite + TypeScript
-docs/                       architecture, events, API, decisions, roadmap
+docker-compose.yml        infra + 4 services + web (one command)
+packages/contracts        event envelope, payload schemas (zod), queue topology
+packages/service-kit      outbox, consumer, inbox, auth, correlation, health, HTTP, logging
+services/<name>-service   src/ (domain + routes), prisma/ (schema + migrations), test/ (unit), test/db/ (real Postgres)
+apps/web                  React + Vite console, nginx config for the container
+scripts/                  postgres.mts (embedded Postgres), demo.mjs (end-to-end demo)
+demo/                     sample spreadsheets (valid, and with deliberate errors)
+docs/                     API, events, architecture, decisions, roadmap
 ```
-
-## Known limitations (current)
-- Business logic isn't implemented yet (M2–M6). Consumers aren't attached yet. They attach with their handlers.
-- **M1 has not run against real Postgres or RabbitMQ.** Everything infra-facing is unit-tested
-  with mocks only. Specifically unverified: the raw SQL in `createSqlOutboxStore`/`claimEvent`
-  against Postgres, publisher-confirm and retry-TTL behaviour on a live broker, the seed script
-  and login against a real `users` table, and the relay holding row locks inside a Prisma
-  interactive transaction. Run `npm run test:integration` once Docker is available.
-- No login rate limiting or lockout yet. No token revocation (short TTL only, ADR-009).
-- Outbox and inbox rows are never pruned (retention job is a known follow-up, ADR-005).
-- An event published before any consumer queue is bound to it is dropped by the broker (no
-  `mandatory`/alternate exchange). Start every service once, or declare queues, before producing.
-- Docker isn't installed on the machine this was scaffolded on, so Compose and the Dockerfiles
-  were validated statically (YAML parse, merge keys, paths) but **not run**. The same goes for
-  the migrations: the SQL was generated offline by `prisma migrate diff` and hasn't been applied
-  to a live Postgres yet.
-- A Postgres readiness failure currently reports `timed out after 2000ms` instead of the
-  underlying connection error, because Prisma keeps retrying the connection internally.

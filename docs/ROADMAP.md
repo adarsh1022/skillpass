@@ -8,6 +8,15 @@ assumptions turned out to be wrong and are listed under "Gaps".
 A milestone is done only when its acceptance checks pass **against real Postgres and RabbitMQ**
 (Docker isn't available on the current dev machine, so that's still outstanding for M1).
 
+## Status (2026-11-28, 12:20 IST)
+
+Done and tested on real PostgreSQL: M2 (workflow core), M3 (certificates, PDF+QR, cancel,
+correction), M4 (verification, partner bulk, rate limits, signed webhooks, rebuild), M5
+(notifications), M6 (hand-overs, deadlines, escalation, stuck view). M7 is partial: polling
+console, compose written. M8 docs are written. **Not built:** F3 quality stage, eligibility override,
+SSE push, OpenAPI file. **Not run:** RabbitMQ integration suite, docker compose (no Docker on the
+dev machine). See README "What is built and how it is proven".
+
 ## Assignment requirements (IDs used below and in tests)
 
 **Evaluation order (PDF p.7):** architecture → engineering of the core (concurrency, duplicates,
