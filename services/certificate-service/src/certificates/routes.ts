@@ -91,5 +91,21 @@ export function certificateRouter(deps: { db: Db; jwtSecret: string; publicVerif
     res.json(await reviewChangeRequest(db, req.auth!, uuid(req.params.id, 'Change request'), false, body.comment));
   });
 
+  /**
+   * Replay the certificate event log (M11, T4). outbox_events is never pruned in this service:
+   * it is the record of everything that happened to certificates. Marking the certificate.*
+   * events unpublished makes the outbox relay publish them again (publisher confirms, in order
+   * of creation). Consumers that already processed them ignore them via their inbox; a consumer
+   * that was reset (verification read model) rebuilds from them.
+   */
+  r.post('/api/v1/admin/event-log/replay', auth, requireRole('SYSTEM_ADMIN'), async (req, res) => {
+    const count = await db.$executeRaw`
+      UPDATE "outbox_events" SET "publishedAt" = NULL, "attempts" = 0, "lastError" = NULL
+      WHERE "eventType" LIKE 'certificate.%' AND "publishedAt" IS NOT NULL`;
+    const total = await db.outboxEvent.count({ where: { eventType: { startsWith: 'certificate.' } } });
+    req.log.warn({ requeued: count, total }, 'certificate event log queued for replay');
+    res.json({ requeued: count, totalCertificateEvents: total });
+  });
+
   return r;
 }

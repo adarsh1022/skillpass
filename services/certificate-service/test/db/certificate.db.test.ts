@@ -206,3 +206,16 @@ describe('M8: candidate name correction', () => {
     await expect(db.certificate.update({ where: { id: c.id }, data: { holderName: 'Someone Else', version: 2 } })).rejects.toThrow(/immutable/);
   });
 });
+
+describe('M11: the certificate event log can be replayed', () => {
+  it('SYSTEM_ADMIN re-queues every certificate.* event for the relay; nobody else can', async () => {
+    await issueOne(990);
+    await db.outboxEvent.updateMany({ where: { eventType: { startsWith: 'certificate.' } }, data: { publishedAt: new Date() } });
+    const total = await db.outboxEvent.count({ where: { eventType: { startsWith: 'certificate.' } } });
+    const admin = `Bearer ${signAccessToken({ sub: randomUUID(), role: 'SYSTEM_ADMIN' }, { secret: SECRET, ttlSeconds: 900 }).token}`;
+    expect((await request(app).post('/api/v1/admin/event-log/replay').set('Authorization', bearer('state1')).send({})).status).toBe(403);
+    const res = await request(app).post('/api/v1/admin/event-log/replay').set('Authorization', admin).send({}).expect(200);
+    expect(res.body).toEqual({ requeued: total, totalCertificateEvents: total });
+    expect(await db.outboxEvent.count({ where: { eventType: { startsWith: 'certificate.' }, publishedAt: null } })).toBe(total);
+  });
+});

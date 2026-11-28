@@ -1,5 +1,7 @@
 import type { CertificateSnapshotV1, EventEnvelope } from '@skillpass/contracts';
+import { PermanentEventError } from '@skillpass/service-kit';
 import type { Prisma } from '../../generated/prisma';
+import { enqueueWebhooks } from './webhooks';
 
 type Tx = Prisma.TransactionClient;
 
@@ -47,4 +49,17 @@ export function maskName(name: string): string {
     .filter(Boolean)
     .map((w) => w[0] + '*'.repeat(Math.max(w.length - 1, 1)))
     .join(' ');
+}
+
+/**
+ * Everything the projection consumer does for one certificate.* event, in its inbox
+ * transaction: update the read model, then queue signed webhooks for every partner that checked
+ * a certificate that is now cancelled or replaced (same transaction => never lost, never twice).
+ */
+export async function applyCertificateEvent(tx: Tx, event: EventEnvelope): Promise<{ changed: boolean; webhooks: number }> {
+  const c = (event.payload as { certificate?: CertificateSnapshotV1 }).certificate;
+  if (!c) throw new PermanentEventError(`unexpected event ${event.eventType}`);
+  const changed = await projectCertificate(tx, event, c);
+  const webhooks = await enqueueWebhooks(tx, event, c);
+  return { changed, webhooks };
 }

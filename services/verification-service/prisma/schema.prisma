@@ -76,8 +76,14 @@ model PartnerApiKey {
   createdAt          DateTime         @default(now()) @db.Timestamptz(3)
   revokedAt          DateTime?        @db.Timestamptz(3)
   lastUsedAt         DateTime?        @db.Timestamptz(3)
+  /// where cancel/replace notifications are POSTed (optional)
+  webhookUrl         String?
+  /// HMAC-SHA256 signing secret, shown to the partner once
+  webhookSecret      String?
 
-  logs VerificationLog[]
+  logs       VerificationLog[]
+  checks     PartnerCertificateCheck[]
+  deliveries WebhookDelivery[]
 
   @@map("partner_api_keys")
 }
@@ -108,4 +114,48 @@ model ProcessedEvent {
 
   @@id([consumer, eventId])
   @@map("processed_events")
+}
+
+enum WebhookStatus {
+  PENDING
+  DELIVERED
+  FAILED
+}
+
+/// Which partner checked which certificate: only these partners are notified on a change.
+model PartnerCertificateCheck {
+  partnerKeyId      String   @db.Uuid
+  certificateNumber String
+  firstCheckedAt    DateTime @default(now()) @db.Timestamptz(3)
+  lastCheckedAt     DateTime @default(now()) @db.Timestamptz(3)
+
+  partnerKey PartnerApiKey @relation(fields: [partnerKeyId], references: [id])
+
+  @@id([partnerKeyId, certificateNumber])
+  @@index([certificateNumber])
+  @@map("partner_certificate_checks")
+}
+
+/// Webhook outbox, written in the projection transaction; one row per (partner, source event).
+model WebhookDelivery {
+  id                String        @id @db.Uuid
+  partnerKeyId      String        @db.Uuid
+  sourceEventId     String        @db.Uuid
+  eventType         String
+  certificateNumber String
+  payload           Json
+  status            WebhookStatus @default(PENDING)
+  attempts          Int           @default(0)
+  nextAttemptAt     DateTime      @default(now()) @db.Timestamptz(3)
+  lockedUntil       DateTime?     @db.Timestamptz(3)
+  lastError         String?
+  lastStatusCode    Int?
+  deliveredAt       DateTime?     @db.Timestamptz(3)
+  createdAt         DateTime      @default(now()) @db.Timestamptz(3)
+
+  partnerKey PartnerApiKey @relation(fields: [partnerKeyId], references: [id])
+
+  @@unique([partnerKeyId, sourceEventId])
+  @@index([status, nextAttemptAt])
+  @@map("webhook_deliveries")
 }

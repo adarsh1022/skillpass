@@ -1,7 +1,6 @@
-import { QUEUES, queuesOwnedBy, type CertificateSnapshotV1 } from '@skillpass/contracts';
+import { QUEUES, queuesOwnedBy } from '@skillpass/contracts';
 import {
   AmqpClient,
-  PermanentEventError,
   idempotentHandler,
   startConsumer,
   assertConsumerQueue,
@@ -16,7 +15,8 @@ import { Redis } from 'ioredis';
 import { SERVICE_NAME, createApp } from './app';
 import { envSchema } from './config';
 import { createPrismaClient } from './db';
-import { projectCertificate } from './verification/projection';
+import { applyCertificateEvent } from './verification/projection';
+import { WebhookDispatcher } from './verification/webhooks';
 import { RedisRateLimiter } from './verification/rate-limit';
 
 function main(): void {
@@ -55,10 +55,8 @@ function main(): void {
           db: prisma,
           consumer: QUEUES.verificationProjection.name,
           handle: async (event, tx, ctx) => {
-            const payload = event.payload as { certificate?: CertificateSnapshotV1 };
-            if (!payload.certificate) throw new PermanentEventError(`unexpected event ${event.eventType}`);
-            const changed = await projectCertificate(tx, event, payload.certificate);
-            ctx.logger.info({ certificateNumber: payload.certificate.certificateNumber, version: payload.certificate.version, changed }, 'certificate projected');
+            const result = await applyCertificateEvent(tx, event);
+            ctx.logger.info(result, 'certificate projected');
           },
         }),
       });
@@ -67,6 +65,9 @@ function main(): void {
   amqp.start();
 
   const limiter = new RedisRateLimiter(redis, () => undefined);
+  // Signed partner webhooks with retries for up to 24 h (partner offline for a day still gets it).
+  const webhooks = new WebhookDispatcher({ db: prisma, logger: logger.child({ component: 'webhooks' }) });
+  webhooks.start();
 
   const app = createApp({
     logger,
@@ -91,6 +92,7 @@ function main(): void {
 
   registerGracefulShutdown(logger, [
     ['http', () => closeHttpServer(server)],
+    ['webhooks', () => webhooks.stop()],
     ['rabbitmq', () => amqp.close()],
     ['redis', () => redis.quit()],
     ['postgres', () => prisma.$disconnect()],
